@@ -118,7 +118,9 @@ def _fastq_depth(path):
 
 
 def enabled():
-    return (os.environ.get("WGS_HEALTHY_REFERENCE_PROVIDER", "").strip().lower() in {"", "cmd"}
+    # The MetaPhlAn3/v30 profile also feeds the cMD cohort models, disease-risk and diet
+    # scores, so it is still prepared when MicrobiomeRepo is the healthy-comparison provider.
+    return (os.environ.get("WGS_HEALTHY_REFERENCE_PROVIDER", "").strip().lower() in {"", "cmd", "microbiomerepo"}
             and os.environ.get("WGS_CMD_AUTO_PROFILE", "true").strip().lower()
             not in {"0", "false", "no", "off"})
 

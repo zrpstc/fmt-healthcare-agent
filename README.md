@@ -4,7 +4,7 @@
 
 请按照下面说明部署。
 
-健康参考仅使用 curatedMetagenomicData（cMD3 / MetaPhlAn 3 / v30）。准备、分层及变量迁移见 [cMD指南](docs/CMD_REFERENCE.md)。
+健康参考默认使用 curatedMetagenomicData（cMD3 / MetaPhlAn 3 / v30），准备、分层及变量迁移见 [cMD指南](docs/CMD_REFERENCE.md)；也可改用 MicrobiomeRepo（SingleM / GTDB R232，待测样本另跑 SingleM），见 [MicrobiomeRepo指南](docs/MREPO_REFERENCE.md)。
 
 ## 消费者版网页报告
 
@@ -213,8 +213,8 @@ bash deploy/restart.sh
 
 ## 8. cMD健康参考
 
-唯一来源是cMD3已发表的成人健康标签粪便对照；报告使用独立MetaPhlAn 3.0.14/v30待测谱。
-未设置 `WGS_HEALTHY_REFERENCE_PROVIDER` 或设为 `cmd` 均使用cMD；其他值明确报不支持。
+默认来源是cMD3已发表的成人健康标签粪便对照；报告使用独立MetaPhlAn 3.0.14/v30待测谱。
+未设置 `WGS_HEALTHY_REFERENCE_PROVIDER` 或设为 `cmd` 均使用cMD；设为 `microbiomerepo` 改用 MicrobiomeRepo 健康对照与独立 SingleM 0.21.4 / GTDB R232 待测谱（cMD 独立谱照常生成，供人群模型与MR评分使用，见 [MicrobiomeRepo指南](docs/MREPO_REFERENCE.md)）；其他值明确报不支持。
 参考包缺失、SHA256不符、版本不兼容、匹配后不足30人时显示“未建立健康对照”，不回退。
 
 P5、P95和目标百分位附固定种子1000次bootstrap的95%置信区间；边界重叠不判高低。

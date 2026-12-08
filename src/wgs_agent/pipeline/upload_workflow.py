@@ -330,8 +330,9 @@ def get_workflow_status(
         except OSError:
             pass
     from .cmd_workflow import get_cmd_status
+    from .singlem_workflow import enabled as mrepo_enabled, get_status as get_mrepo_status
 
-    healthy_reference = get_cmd_status(sample_id)
+    healthy_reference = get_mrepo_status(sample_id) if mrepo_enabled() else get_cmd_status(sample_id)
     artifacts["healthy_reference"] = healthy_reference["ready"]
     from .strain_virulence import load_chapter4_inputs
     chapter_four = {key: {"status": value.get("status", "not_run"),

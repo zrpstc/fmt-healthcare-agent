@@ -362,7 +362,8 @@ class LoadSpeciesDataTool(BaseTool):
 
 class CompareReferenceTool(BaseTool):
     name = "compare_reference"
-    description = "以独立MetaPhlAn3/v30待测谱比较cMD健康参考，返回置信区间、越界基线及不可用原因。"
+    description = ("以独立待测谱比较所配置的健康参考（cMD：MetaPhlAn3/v30；MicrobiomeRepo：SingleM/GTDB R232），"
+                   "返回置信区间、越界基线及不可用原因。")
     input_schema: dict[str, object] = {
         "type": "object",
         "properties": {

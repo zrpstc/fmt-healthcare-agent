@@ -204,7 +204,7 @@ def test_unsupported_provider_is_explicit_and_logged(cohort, monkeypatch, caplog
     monkeypatch.setenv('WGS_HEALTHY_REFERENCE_PROVIDER', 'removed-provider')
     result = refresh(cohort[2])
     assert result['healthy_comparison']['audit']['reason'] == 'unsupported_provider'
-    assert 'only cmd is supported' in caplog.text
+    assert 'only cmd/microbiomerepo are supported' in caplog.text
     assert not result['healthy_comparison']['species']
 
 

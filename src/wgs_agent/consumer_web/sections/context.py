@@ -118,7 +118,27 @@ class Context:
             name = row.get("species") or row.get("name") or row.get("label")
             if name:
                 result[canonical(str(name))] = row
+        if self.reference_provider == "microbiomerepo":
+            # GTDB R232 rows are also reachable by the MetaPhlAn spelling used elsewhere in the
+            # report ("blautia a wexlerae" -> "blautia wexlerae"; "phocaeicola vulgatus" ->
+            # "bacteroides vulgatus").  An exact key always wins; when GTDB splits one MetaPhlAn
+            # species into several clades, the most abundant row (rows are sorted) is used.
+            from wgs_agent.reporting.disease_risk import GTDB_TO_MPA
+            for row in self.healthy_rows:
+                name = row.get("species") or row.get("name") or row.get("label")
+                if not name:
+                    continue
+                tokens = str(name).replace("_", " ").casefold().split()
+                stripped = " ".join(t for i, t in enumerate(tokens) if i == 0 or not (len(t) <= 2 and t.isalpha()))
+                for alias in (stripped, GTDB_TO_MPA.get(stripped, "")):
+                    if alias:
+                        result.setdefault(canonical(alias), row)
         return result
+
+    @property
+    def reference_provider(self) -> str:
+        audit = self.healthy_comparison.get("audit")
+        return str(audit.get("provider") or "cmd") if isinstance(audit, dict) else "cmd"
 
     @property
     def reference_n(self) -> int | None:

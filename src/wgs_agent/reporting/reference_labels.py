@@ -1,12 +1,16 @@
 """Display labels come from the actual comparison provider, never a stale template."""
 
+def _audit(inputs):
+    audit = ((inputs.get("healthy_comparison") or {}).get("audit") or {})
+    return audit if isinstance(audit, dict) else {}
+
+
 def short(inputs):
-    return "cMD"
+    return str(_audit(inputs).get("short_label") or "cMD")
 
 
 def title(inputs):
-    audit = ((inputs.get("healthy_comparison") or {}).get("audit") or {})
-    return audit.get("reference_population", "curatedMetagenomicData健康标签成人粪便对照")
+    return _audit(inputs).get("reference_population", "curatedMetagenomicData健康标签成人粪便对照")
 
 
 def profile(inputs):
@@ -14,7 +18,14 @@ def profile(inputs):
 
 
 def method(inputs):
+    if _audit(inputs).get("provider") == "microbiomerepo":
+        return "SingleM / GTDB R232（参考Sandpiper 2.0.1；待测SingleM固定版本与R232元包）"
     return "MetaPhlAn 3 / v30（待测3.0.14；来源小版本未公布）"
+
+
+def short_for_version(generated_by) -> str:
+    """Label of one comparison row, from the provider version that produced it."""
+    return {"cmd-reference-v1": "cMD", "mrepo-reference-v1": "MicrobiomeRepo"}.get(str(generated_by or ""), "")
 
 
 def audit_summary(inputs):
