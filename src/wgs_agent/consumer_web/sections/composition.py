@@ -194,8 +194,8 @@ def build(ctx: Context) -> dict[str, Any]:
         blocks = [
             {
                 "type": "paragraph",
-                "text": (f"对照人群：{count(ctx.reference_n)}名来自公开研究的健康成人（未按年龄、性别、地区匹配）。"
-                         if ctx.reference_n else "对照人群：来自公开研究的健康成人（未按年龄、性别、地区匹配）。"),
+                "text": (f"对照人群：{count(ctx.reference_n)}名来自公开研究的健康成人{ctx.reference_matching}。"
+                         if ctx.reference_n else f"对照人群：来自公开研究的健康成人{ctx.reference_matching}。"),
             },
             {"type": "tier_scales", "rows": rows},
             {"type": "paragraph", "text": difference},

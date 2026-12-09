@@ -39,7 +39,7 @@ from .sections import (
 from .sections.context import Context
 from .sections.panel import watch_species
 
-BUILDER_VERSION = "consumer-web-builder-v8"
+BUILDER_VERSION = "consumer-web-builder-v9"
 SCHEMA_VERSION = "consumer-report/1"
 
 
@@ -138,6 +138,9 @@ def _reference_summary() -> str:
         directories.insert(0, ("healthy", provider_module(provider).reference_dir))
     except KeyError:
         parts.append("unsupported-provider")
+    if provider == "microbiomerepo":
+        from wgs_agent.reporting import mrepo
+        directories.insert(1, ("healthy-pooled", mrepo.pooled_reference_dir))
     for name, directory in directories:
         try:
             base = directory()

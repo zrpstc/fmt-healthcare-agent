@@ -52,12 +52,13 @@ def write_target(root, sid="T", a=30, b=50, other=20, pipeline=None, raw=None, e
     return root
 
 
-def write_bundle(base, n=35, criteria=None):
+def write_bundle(base, n=35, criteria=None, countries=None, stratify_by=()):
     base.mkdir(parents=True)
     labels = [{"sample_id": f"PRJ1::SAMN{i}", "original_sample_id": f"SAMN{i}", "subject_id": f"P{i}",
                "study_id": "PRJ1", "phenotype": mrepo.PHENOTYPE, "source_runs": "",
                "source_samples": f"SAMN{i},ERS{9000 + i}", "age": "40.00",
-               "sex": "female", "country": "CHN", "number_reads": str(10_000_000 + i)} for i in range(n)]
+               "sex": "female", "country": countries[i] if countries else "CHN",
+               "number_reads": str(10_000_000 + i)} for i in range(n)]
     with (base / "metadata.tsv").open("w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(labels[0]), delimiter="\t")
         writer.writeheader()
@@ -70,7 +71,7 @@ def write_bundle(base, n=35, criteria=None):
                 "source_package": mrepo.SOURCE_PACKAGE, "source_package_version": "1.35.1",
                 "source_url": mrepo.SOURCE_URL, "phenotype": mrepo.PHENOTYPE, "body_site": "stool",
                 "feature_level": "species", "pipeline": mrepo.PIPELINE, "normalization": mrepo.NORMALIZATION,
-                "unit": "%", "complete_species_profiles": True, "minimum_subjects": 30, "stratify_by": [],
+                "unit": "%", "complete_species_profiles": True, "minimum_subjects": 30, "stratify_by": list(stratify_by),
                 "selection_criteria": criteria or CRITERIA,
                 "files": {name: mrepo.digest((base / name).read_bytes()) for name in ("metadata.tsv", "species_abundance.tsv")}}
     (base / "manifest.json").write_text(json.dumps(manifest))
@@ -444,3 +445,88 @@ def test_postfmt_shell_runs_cmd_then_singlem_with_knead_dir(tmp_path):
     first, second = log.read_text().splitlines()
     assert "wgs_agent.pipeline.cmd_workflow" in first and "wgs_agent.pipeline.singlem_workflow" in second
     assert f"--knead-dir {tmp_path / 'knead'}" in second
+
+
+# ------------------------------------------------------------------ country stratification
+@pytest.fixture
+def stratified(tmp_path, monkeypatch):
+    population.clear_bundle_cache()
+    countries = ["CHN"] * 35 + ["MEX"] * 5
+    base = write_bundle(tmp_path / "by-country", n=40, countries=countries, stratify_by=["country"])
+    pooled = write_bundle(tmp_path / "pooled", n=40, countries=countries)
+    profiles = tmp_path / "targets"
+    for sid, country in (("CN", "CHN"), ("MX", "MEX"), ("NONE", None)):
+        write_target(profiles, sid, provenance={"comparison_metadata": {"country": country}} if country else None)
+    monkeypatch.setenv("WGS_MREPO_REFERENCE_DIR", str(base))
+    monkeypatch.setenv("WGS_MREPO_POOLED_REFERENCE_DIR", str(pooled))
+    monkeypatch.setenv("WGS_MREPO_PROFILES_DIR", str(profiles))
+    monkeypatch.setenv("WGS_HEALTHY_REFERENCE_PROVIDER", "microbiomerepo")
+    return base, pooled, profiles
+
+
+def test_country_stratum_matches_the_upload_country(stratified):
+    base, _, _ = stratified
+    audit = mrepo.compare("CN", {})["audit"]
+    assert audit["status"] == "available" and audit["n_subjects"] == 35 and audit["file"] == str(base)
+    assert audit["matched_stratum"] == {"country": "CHN"} and "stratum_fallback" not in audit
+    assert reference_labels.matching_text(audit) == "国家/地区=CHN"
+    # Report-time metadata overrides the profiling-time country, case-insensitively.
+    assert mrepo.compare("NONE", {"country": "chn"})["audit"]["matched_stratum"] == {"country": "CHN"}
+
+
+def test_missing_or_small_country_falls_back_to_the_pooled_bundle(stratified):
+    _, pooled, _ = stratified
+    audit = mrepo.compare("NONE", {})["audit"]
+    assert audit["status"] == "available" and audit["n_subjects"] == 40 and audit["file"] == str(pooled)
+    assert audit["stratify_by"] == [] and "matched_stratum" not in audit
+    assert audit["stratum_fallback"]["reason"] == "missing_matching_metadata"
+    assert audit["stratum_fallback"]["requested_stratum"] is None
+    assert audit["limitations"][-1].startswith("待测样本未提供国家/地区，未能分层比较")
+    assert reference_labels.matching_text(audit) == "总体（未提供国家/地区，未分层）"
+    small = mrepo.compare("MX", {})["audit"]
+    assert small["n_subjects"] == 40 and small["stratum_fallback"]["reason"] == "insufficient_subjects"
+    assert small["stratum_fallback"]["requested_stratum"] == {"country": "MEX"}
+    assert small["stratum_fallback"]["stratified_n_subjects"] == 5
+    assert "国家/地区MEX健康参考排除同一个体后为5人，低于30人门槛" in small["limitations"][-1]
+    assert reference_labels.matching_text(small) == "总体（国家/地区MEX参考人数不足，未分层）"
+    # cMD audits keep the previous wording.
+    assert reference_labels.matching_text({"stratify_by": []}) == "总体（未匹配人口学）"
+
+
+def test_pooled_fallback_needs_a_configured_unstratified_bundle(stratified, monkeypatch, tmp_path):
+    base, _, _ = stratified
+    assert mrepo.compare("ABSENT", {})["audit"]["reason"] == "target_missing"  # never hidden by the pooled bundle
+    monkeypatch.setenv("WGS_MREPO_POOLED_REFERENCE_DIR", str(base))
+    assert mrepo.compare("NONE", {})["audit"]["reason"] == "missing_matching_metadata"
+    other = write_bundle(tmp_path / "other-stratified", n=40, countries=["CHN"] * 40, stratify_by=["country"])
+    monkeypatch.setenv("WGS_MREPO_POOLED_REFERENCE_DIR", str(other))
+    audit = mrepo.compare("NONE", {})["audit"]
+    assert audit["reason"] == "missing_matching_metadata" and audit["pooled_fallback"] == "pooled_reference_stratified"
+    monkeypatch.delenv("WGS_MREPO_POOLED_REFERENCE_DIR")
+    audit = mrepo.compare("NONE", {})["audit"]
+    assert audit["reason"] == "missing_matching_metadata" and "pooled_fallback" not in audit
+
+
+def test_consumer_text_names_the_matched_country_or_the_fallback():
+    def matching(audit):
+        document = {"template_inputs": {"taxonomy": {"ranks": {"species": []}},
+                                        "healthy_comparison": {"audit": audit, "species": []}}}
+        index = ReferenceIndex(document)
+        return Context(document, {}, GlossaryService(), NameRegistry(document), index,
+                       GraphBuilder(document, index)).reference_matching
+    assert matching({"provider": "microbiomerepo", "matched_stratum": {"country": "CHN"}}) == "（限中国大陆人群，未按年龄、性别匹配）"
+    assert "使用全体健康成人" in matching({"provider": "microbiomerepo", "stratum_fallback": {"reason": "insufficient_subjects"}})
+    assert matching({"provider": "cmd", "stratify_by": []}) == "（未按年龄、性别、地区匹配）"
+
+
+def test_singlem_workflow_records_the_upload_country_and_matched_stratum(automatic, tmp_path, monkeypatch):
+    output, profiles, _ = automatic
+    population.clear_bundle_cache()
+    base = write_bundle(tmp_path / "by-country", n=35, countries=["CHN"] * 35, stratify_by=["country"])
+    monkeypatch.setenv("WGS_MREPO_REFERENCE_DIR", str(base))
+    group = tmp_path / "NEW.json"
+    group.write_text(json.dumps({"sample_id": "NEW", "project": "USER_UPLOAD", "country": "CHN",
+                                 "runs": [{"run_accession": "NEW", "layout": "single"}]}))
+    state = workflow.ensure_mrepo_profile("NEW", output_root=output, group_json=group)
+    assert state["ready"] and state["matched_stratum"] == {"country": "CHN"} and state["stratum_fallback"] is None
+    assert json.loads((profiles / "NEW/provenance.json").read_text())["comparison_metadata"]["country"] == "CHN"

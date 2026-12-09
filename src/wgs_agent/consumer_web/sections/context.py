@@ -145,6 +145,23 @@ class Context:
         return str(audit.get("provider") or "cmd") if isinstance(audit, dict) else "cmd"
 
     @property
+    def reference_matching(self) -> str:
+        """Parenthetical on how the healthy reference was matched to this sample."""
+        audit = self.healthy_comparison.get("audit")
+        audit = audit if isinstance(audit, dict) else {}
+        stratum = audit.get("matched_stratum")
+        if isinstance(stratum, dict) and stratum:
+            from wgs_agent.reporting.mrepo import COUNTRY_NAMES, STRATUM_TITLES
+            names = "、".join(COUNTRY_NAMES.get(v, v) if k == "country" else f"{STRATUM_TITLES.get(k, k)}{v}"
+                             for k, v in stratum.items())
+            unmatched = [title for field, title in (("age_band", "年龄"), ("sex", "性别"), ("country", "地区"))
+                         if field not in stratum]
+            return f"（限{names}人群" + (f"，未按{'、'.join(unmatched)}匹配" if unmatched else "") + "）"
+        if isinstance(audit.get("stratum_fallback"), dict):
+            return "（本样本未提供国家/地区或同地区对照人数不足，使用全体健康成人；未按年龄、性别、地区匹配）"
+        return "（未按年龄、性别、地区匹配）"
+
+    @property
     def reference_n(self) -> int | None:
         """Number of healthy reference subjects actually used for this sample."""
         audit = self.healthy_comparison.get("audit")

@@ -6,7 +6,7 @@
 
 | 能力 | MicrobiomeRepo（SingleM / GTDB R232） | cMD（MetaPhlAn 3 / v30） |
 |---|---|---|
-| 健康人群对照 | provider=microbiomerepo 时使用；默认总体，待测样本带 `country` 时可用 `--stratify-by country` 中国分层 | provider=cmd 时使用（默认底座） |
+| 健康人群对照 | provider=microbiomerepo 时使用；按上传时填写的国家/地区分层（如中国大陆 998 人），未填或该层不足 30 人时改用总体包并注明原因 | provider=cmd 时使用（默认底座） |
 | 疾病风险 MR 评分（`disease_risk`） | 配置 `WGS_MREPO_DISEASE_RISK_DIR` 且有 SingleM 待测谱时使用 GTDB 口径 | 未配置、包无效或 SingleM 谱未就绪时自动使用 |
 | 膳食营养 MR 评分（`diet_nutrition`） | 配置 `WGS_MREPO_DIET_NUTRITION_DIR` 且有 SingleM 待测谱时使用 | 同上 |
 | 患者人群分布 | 仅对 MicrobiomeRepo 中 ≥30 例且 ≥2 项研究的病种生成 | 其余病种在 `patients_cmd` 中单独给出 cMD 分数与 cMD 患者分布，不画在 GTDB 坐标上 |
@@ -75,6 +75,8 @@ SRC=/storageB/zhanghaiyang/fmtha-data/fmt-databases/microbiomerepo/source/2026-1
 REF=/storageB/zhanghaiyang/fmtha-data/var/reference/microbiomerepo
 PYTHONPATH=src .venv/bin/python scripts/prepare_mrepo_reference.py --source-dir $SRC \
   --source-version 1.34.0-export-2026-12-08 --output $REF/v1
+PYTHONPATH=src .venv/bin/python scripts/prepare_mrepo_reference.py --source-dir $SRC \
+  --source-version 1.34.0-export-2026-12-08 --stratify-by country --output $REF/v1-by-country
 PYTHONPATH=src .venv/bin/python scripts/prepare_mrepo_disease_risk.py --source-dir $SRC \
   --source-version 1.34.0-export-2026-12-08 --output $REF/disease-risk-gtdb-v1
 PYTHONPATH=src .venv/bin/python scripts/prepare_mrepo_diet_nutrition.py --source-dir $SRC \
@@ -83,13 +85,20 @@ PYTHONPATH=src .venv/bin/python scripts/prepare_mrepo_diet_nutrition.py --source
 
 （中国分层的 MR 包另加 `--country CHN` 并换输出目录。）
 
-健康对照包默认不分层（与生产 cMD 包 `stratify_by=[]` 一致）。`--stratify-by country` 要求每个待测样本的元数据带 `country`：比较按完整分层精确匹配，缺失时返回 `missing_matching_metadata`，健康对照整段不可用。当前上传流程不采集 country，所以只有在 group JSON 或分析元数据补齐 country 后，才把 `WGS_MREPO_REFERENCE_DIR` 指向分层包（如 `$REF/v1-by-country`）。
+### 国家/地区分层
+
+上传页的“国家/地区”下拉框（默认中国大陆 CHN，可选“其他或未知”）随表单提交为 ISO 3166-1 三位代码，API 校验后写入 group JSON 的 `country`，SingleM 流程把它记入 `provenance.json` 的 `comparison_metadata`，报告重算比较时据此匹配。
+
+`WGS_MREPO_REFERENCE_DIR` 指向按国家分层的包（`v1-by-country`），`WGS_MREPO_POOLED_REFERENCE_DIR` 指向不分层的总体包（`v1`）。比较先用分层包；仅当待测缺少 `country`（`missing_matching_metadata`）或该国家排除同一个体后不足 30 人（`insufficient_subjects`）时改用总体包，audit 记录 `stratum_fallback`（原因、请求的分层、分层包人数），局限性中写明原因；分层成功时 audit 记录 `matched_stratum`（如 `{"country": "CHN"}`）。其他失败（缺谱、质控、版本不符）照常报告，不改用总体包。总体包必须 `stratify_by=[]`，否则不兜底。未设置 `WGS_MREPO_POOLED_REFERENCE_DIR` 时分层包按原规则精确匹配，不兜底。cMD 路径不受影响。
+
+上传前已有的样本没有 `country`，自动用总体包。
 
 3. `.env`：
 
 ```bash
 WGS_HEALTHY_REFERENCE_PROVIDER=microbiomerepo
-WGS_MREPO_REFERENCE_DIR=/storageB/zhanghaiyang/fmtha-data/var/reference/microbiomerepo/v1
+WGS_MREPO_REFERENCE_DIR=/storageB/zhanghaiyang/fmtha-data/var/reference/microbiomerepo/v1-by-country
+WGS_MREPO_POOLED_REFERENCE_DIR=/storageB/zhanghaiyang/fmtha-data/var/reference/microbiomerepo/v1
 WGS_MREPO_PROFILES_DIR=/storageB/zhanghaiyang/fmtha-data/var/reference-targets/microbiomerepo
 WGS_MREPO_DISEASE_RISK_DIR=/storageB/zhanghaiyang/fmtha-data/var/reference/microbiomerepo/disease-risk-gtdb-v1
 WGS_MREPO_DIET_NUTRITION_DIR=/storageB/zhanghaiyang/fmtha-data/var/reference/microbiomerepo/diet-nutrition-gtdb-v1

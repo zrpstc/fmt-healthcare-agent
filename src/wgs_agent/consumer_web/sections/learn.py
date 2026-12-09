@@ -40,7 +40,8 @@ def build(ctx: Context, downloads: list[dict]) -> dict[str, Any]:
         })
 
     n = ctx.reference_n
-    available = f"本样本可用对照为 {n:,} 人。" if n else ""
+    scope = ctx.reference_matching if ctx.reference_provider == "microbiomerepo" else ""
+    available = f"本样本可用对照为 {n:,} 人{scope}。" if n else ""
     methods = [
         ("参考人群", (f"参考数据来自 MicrobiomeRepo 整理的公开研究健康对照成人粪便宏基因组；{available}参考谱为 Sandpiper 2.0.1 的 SingleM / GTDB R232 谱，目标谱用固定版本 SingleM 和同一 GTDB R232 元包独立生成；分类到种的部分内归一化。P5–P95 是参考人群中间 90% 的区间，经验百分位由 bootstrap 估计，均不是疾病概率。"
                       if ctx.reference_provider == "microbiomerepo" else

@@ -15,9 +15,11 @@ taken before truncation, as ``1 - unassigned`` is for the reference).
 from __future__ import annotations
 
 import csv
+import dataclasses
 import io
 import json
 import math
+import os
 from pathlib import Path
 
 from wgs_fmt_platform.paths import runtime_path
@@ -93,6 +95,16 @@ def reference_dir() -> Path:
 
 def profiles_dir() -> Path:
     return runtime_path("WGS_MREPO_PROFILES_DIR", "reference-targets", "microbiomerepo")
+
+
+def pooled_reference_dir() -> Path | None:
+    """WGS_MREPO_POOLED_REFERENCE_DIR: unstratified bundle used when the stratified one cannot match.
+
+    None when not configured: a stratified WGS_MREPO_REFERENCE_DIR then fails as before.
+    """
+    if not os.environ.get("WGS_MREPO_POOLED_REFERENCE_DIR", "").strip():
+        return None
+    return runtime_path("WGS_MREPO_POOLED_REFERENCE_DIR", "reference", "microbiomerepo", "v1")
 
 
 # ------------------------------------------------------------ condensed -> target files
@@ -306,12 +318,69 @@ def load_bundle(base: Path):
     return result
 
 
+# A stratified bundle falls back to the pooled one only when the target cannot be matched;
+# every other failure (missing profile, QC, pipeline) is reported as is.
+POOLED_FALLBACK_REASONS = ("missing_matching_metadata", "insufficient_subjects")
+STRATUM_TITLES = {"country": "国家/地区", "sex": "性别", "age_band": "年龄段"}
+# Display names of the upload form's countries (apps/workspace-web/app/samples/page.tsx).
+COUNTRY_NAMES = {"CHN": "中国大陆", "HKG": "中国香港", "JPN": "日本", "USA": "美国", "GBR": "英国"}
+
+
+def _stratum(audit: dict) -> dict[str, str]:
+    """{field: value} of the stratum the comparison selected (country upper-cased, e.g. CHN)."""
+    fields = audit.get("stratify_by") or []
+    values = audit.get("selected_stratum") or []
+    return {f: str(v).upper() if f == "country" else str(v) for f, v in zip(fields, values)}
+
+
+def stratum_text(stratum: dict) -> str:
+    return "、".join(f"{STRATUM_TITLES.get(k, k)}{v}" for k, v in stratum.items())
+
+
+def _fallback_limitation(reason: str, stratified: dict) -> str:
+    if reason == "missing_matching_metadata":
+        why = "待测样本未提供" + "、".join(STRATUM_TITLES.get(f, f) for f in stratified.get("stratify_by", []))
+    else:
+        why = (f"{stratum_text(_stratum(stratified)) or '所需分层'}健康参考排除同一个体后为"
+               f"{stratified.get('n_subjects', 0)}人，低于{stratified.get('minimum_subjects', 30)}人门槛")
+    return why + f"，未能分层比较；健康对照改用{SHORT_LABEL}全体健康成人。"
+
+
 def compare(sample_id: str, metadata: dict) -> dict:
+    """Healthy comparison against WGS_MREPO_REFERENCE_DIR, else the pooled bundle with the reason kept."""
+    result = _compare(SPEC, sample_id, metadata)
+    audit = result["audit"]
+    if audit.get("status") == "available":
+        if audit.get("stratify_by"):
+            audit["matched_stratum"] = _stratum(audit)
+        return result
+    reason, pooled = audit.get("reason"), pooled_reference_dir()
+    if reason not in POOLED_FALLBACK_REASONS or not audit.get("stratify_by") or pooled is None:
+        return result
+    if pooled.resolve() == reference_dir().resolve():
+        return result
+    fallback = _compare(dataclasses.replace(SPEC, reference_dir=lambda: pooled), sample_id, metadata)
+    pooled_audit = fallback["audit"]
+    if pooled_audit.get("stratify_by"):
+        audit["pooled_fallback"] = "pooled_reference_stratified"
+        return result
+    if pooled_audit.get("status") != "available":
+        audit["pooled_fallback"] = pooled_audit.get("reason")
+        return result
+    pooled_audit["stratum_fallback"] = {
+        "reason": reason, "reason_cn": REASONS[reason], "stratify_by": list(audit["stratify_by"]),
+        "requested_stratum": _stratum(audit) or None, "stratified_reference": audit.get("file"),
+        "stratified_n_subjects": audit.get("n_subjects")}
+    pooled_audit.setdefault("limitations", []).append(_fallback_limitation(reason, audit))
+    return fallback
+
+
+def _compare(spec, sample_id: str, metadata: dict) -> dict:
     from .cmd import community_ordination
-    result = population.compare(sample_id, metadata, spec=SPEC, loader=load_bundle,
+    result = population.compare(sample_id, metadata, spec=spec, loader=load_bundle,
                                 ordination=community_ordination, reasons=REASONS)
     try:
-        criteria = load_bundle(reference_dir())[0]["selection_criteria"]
+        criteria = load_bundle(spec.reference_dir())[0]["selection_criteria"]
     except (OSError, ValueError, TypeError, KeyError, UnicodeError, csv.Error):
         return result
     audit = result.get("audit", {})

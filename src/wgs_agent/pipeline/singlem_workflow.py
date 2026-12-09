@@ -292,7 +292,9 @@ def _ensure_locked(sample_id, output_root, group_json, metadata, threads, knead_
         ready = audit.get("status") == "available"
         return save(state="available" if ready else "failed", ready=ready,
                     reason=audit.get("reason"), n_subjects=audit.get("n_subjects"), reused=reused,
-                    reference_version=audit.get("version"), input_layout=layout)
+                    reference_version=audit.get("version"), input_layout=layout,
+                    matched_stratum=audit.get("matched_stratum"),
+                    stratum_fallback=(audit.get("stratum_fallback") or {}).get("reason"))
     except PermissionError:
         return save(state="failed", reason="preparation_permission_denied")
     except FileNotFoundError:
