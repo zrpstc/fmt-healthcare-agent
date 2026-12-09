@@ -214,7 +214,7 @@ bash deploy/restart.sh
 ## 8. cMD健康参考
 
 默认来源是cMD3已发表的成人健康标签粪便对照；报告使用独立MetaPhlAn 3.0.14/v30待测谱。
-未设置 `WGS_HEALTHY_REFERENCE_PROVIDER` 或设为 `cmd` 均使用cMD；设为 `microbiomerepo` 改用 MicrobiomeRepo 健康对照与独立 SingleM 0.21.4 / GTDB R232 待测谱（cMD 独立谱照常生成，供人群模型与MR评分使用，见 [MicrobiomeRepo指南](docs/MREPO_REFERENCE.md)）；其他值明确报不支持。
+未设置 `WGS_HEALTHY_REFERENCE_PROVIDER` 或设为 `cmd` 均使用cMD；设为 `microbiomerepo` 改用 MicrobiomeRepo 健康对照与独立 SingleM 0.21.4 / GTDB R232 待测谱（cMD 独立谱照常生成，供人群模型与cMD MR兜底使用；另配 `WGS_MREPO_DISEASE_RISK_DIR` / `WGS_MREPO_DIET_NUTRITION_DIR` 后疾病与膳食MR评分改用GTDB R232口径，见 [MicrobiomeRepo指南](docs/MREPO_REFERENCE.md)）；其他值明确报不支持。
 参考包缺失、SHA256不符、版本不兼容、匹配后不足30人时显示“未建立健康对照”，不回退。
 
 P5、P95和目标百分位附固定种子1000次bootstrap的95%置信区间；边界重叠不判高低。
