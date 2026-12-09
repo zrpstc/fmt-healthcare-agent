@@ -134,6 +134,17 @@ test("single-end submission does not send a previously selected mate", async t =
   await promise;
 });
 
+test("browser sends the selected country and omits an unknown one", async t => {
+  const value = browser(t);
+  for (const [country, sent] of [["CHN", "CHN"], ["", null]]) {
+    const promise = uploadSampleFiles({ ...value, country });
+    const xhr = FakeXHR.latest;
+    assert.equal(xhr.form.get("country"), sent);
+    xhr.status = 202; xhr.responseText = JSON.stringify({ sample_id: "synthetic", state: "running" }); xhr.onload();
+    await promise;
+  }
+});
+
 for (const [event, message] of [["ontimeout", /15 分钟/], ["onerror", /连接中断/], ["onabort", /已取消/]]) {
   test(`browser ${event} rejects instead of waiting forever`, async t => {
     const promise = uploadSampleFiles(browser(t));
