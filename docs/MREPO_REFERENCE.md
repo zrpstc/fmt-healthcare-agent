@@ -6,7 +6,7 @@
 
 | 能力 | MicrobiomeRepo（SingleM / GTDB R232） | cMD（MetaPhlAn 3 / v30） |
 |---|---|---|
-| 健康人群对照 | provider=microbiomerepo 时使用；支持 `--stratify-by country` 中国分层 | provider=cmd 时使用（默认底座） |
+| 健康人群对照 | provider=microbiomerepo 时使用；默认总体，待测样本带 `country` 时可用 `--stratify-by country` 中国分层 | provider=cmd 时使用（默认底座） |
 | 疾病风险 MR 评分（`disease_risk`） | 配置 `WGS_MREPO_DISEASE_RISK_DIR` 且有 SingleM 待测谱时使用 GTDB 口径 | 未配置、包无效或 SingleM 谱未就绪时自动使用 |
 | 膳食营养 MR 评分（`diet_nutrition`） | 配置 `WGS_MREPO_DIET_NUTRITION_DIR` 且有 SingleM 待测谱时使用 | 同上 |
 | 患者人群分布 | 仅对 MicrobiomeRepo 中 ≥30 例且 ≥2 项研究的病种生成 | 其余病种在 `patients_cmd` 中单独给出 cMD 分数与 cMD 患者分布，不画在 GTDB 坐标上 |
@@ -74,7 +74,7 @@ mkdir -p "$WGS_BIOINFORMATICS_DATABASE_ROOT/singlem"
 SRC=/storageB/zhanghaiyang/fmtha-data/fmt-databases/microbiomerepo/source/2026-12-08
 REF=/storageB/zhanghaiyang/fmtha-data/var/reference/microbiomerepo
 PYTHONPATH=src .venv/bin/python scripts/prepare_mrepo_reference.py --source-dir $SRC \
-  --source-version 1.34.0-export-2026-12-08 --stratify-by country --output $REF/v1
+  --source-version 1.34.0-export-2026-12-08 --output $REF/v1
 PYTHONPATH=src .venv/bin/python scripts/prepare_mrepo_disease_risk.py --source-dir $SRC \
   --source-version 1.34.0-export-2026-12-08 --output $REF/disease-risk-gtdb-v1
 PYTHONPATH=src .venv/bin/python scripts/prepare_mrepo_diet_nutrition.py --source-dir $SRC \
@@ -82,6 +82,8 @@ PYTHONPATH=src .venv/bin/python scripts/prepare_mrepo_diet_nutrition.py --source
 ```
 
 （中国分层的 MR 包另加 `--country CHN` 并换输出目录。）
+
+健康对照包默认不分层（与生产 cMD 包 `stratify_by=[]` 一致）。`--stratify-by country` 要求每个待测样本的元数据带 `country`：比较按完整分层精确匹配，缺失时返回 `missing_matching_metadata`，健康对照整段不可用。当前上传流程不采集 country，所以只有在 group JSON 或分析元数据补齐 country 后，才把 `WGS_MREPO_REFERENCE_DIR` 指向分层包（如 `$REF/v1-by-country`）。
 
 3. `.env`：
 
