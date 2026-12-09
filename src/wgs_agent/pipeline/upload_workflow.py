@@ -330,9 +330,12 @@ def get_workflow_status(
         except OSError:
             pass
     from .cmd_workflow import get_cmd_status
-    from .singlem_workflow import enabled as mrepo_enabled, get_status as get_mrepo_status
+    from .singlem_workflow import get_status as get_mrepo_status, provider as healthy_provider
 
-    healthy_reference = get_mrepo_status(sample_id) if mrepo_enabled() else get_cmd_status(sample_id)
+    # The configured provider decides the source, so a disabled SingleM profile reports
+    # "disabled" instead of silently showing the cMD state.
+    healthy_reference = (get_mrepo_status(sample_id) if healthy_provider() == "microbiomerepo"
+                         else get_cmd_status(sample_id))
     artifacts["healthy_reference"] = healthy_reference["ready"]
     from .strain_virulence import load_chapter4_inputs
     chapter_four = {key: {"status": value.get("status", "not_run"),

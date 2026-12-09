@@ -78,11 +78,13 @@ prepare_healthy_comparison() {
         printf 'HEALTHY_REFERENCE failed; see independent workflow state\n' >&2
     fi
     [[ "$provider" == "microbiomerepo" ]] || return 0
+    # Paired runs are profiled from their dehosted KneadData mates (R1/R2), not the merged FASTQ.
     if ! ENV_ROOT="$ENV_ROOT" DB_ROOT="$DB_ROOT" \
         PYTHONPATH="$APP_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" \
         "$app_python" -m wgs_agent.pipeline.singlem_workflow \
         --sample-id "$SAMPLE_ID" --output-root "$OUTPUT_ROOT" \
-        --group-json "$GROUP_JSON" --threads "${WGS_SINGLEM_THREADS:-$METAPHLAN_THREADS}"; then
+        --group-json "$GROUP_JSON" --knead-dir "${KNEAD_DIR:-$OUTPUT_ROOT/work/$SAMPLE_ID/knead}" \
+        --threads "${WGS_SINGLEM_THREADS:-$METAPHLAN_THREADS}"; then
         printf 'HEALTHY_REFERENCE (MicrobiomeRepo) failed; see independent workflow state\n' >&2
     fi
 }
