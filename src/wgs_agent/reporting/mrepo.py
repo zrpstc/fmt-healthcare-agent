@@ -3,14 +3,20 @@
 MicrobiomeRepo ships, for every public human metagenome, the Sandpiper 2.0.1 community
 profile that SingleM produced against GTDB R232.  The target sample is profiled
 separately with a pinned SingleM release and the matching R232 metapackage
-(``wgs_agent.pipeline.singlem_workflow``).  Reference and target are both reduced to the
-coverage assigned to the species level and renormalised to 100%; the unassigned share is
-kept only as a quality-control measure.
+(``wgs_agent.pipeline.singlem_workflow``).
+
+The MicrobiomeRepo export drops species rows below a relative-abundance / coverage floor
+(recorded in the bundle's ``selection_criteria.qc``).  The target is truncated at the same
+floor before both are reduced to the species level and renormalised to 100%, so richness,
+evenness and the outlier baseline use one definition.  The unassigned share is kept only as
+a quality-control measure (``known_species_fraction = species coverage / root coverage``,
+taken before truncation, as ``1 - unassigned`` is for the reference).
 """
 from __future__ import annotations
 
 import csv
 import io
+import json
 import math
 from pathlib import Path
 
@@ -40,12 +46,12 @@ SHORT_LABEL = "MicrobiomeRepo"
 POPULATION = "MicrobiomeRepo 健康对照成人粪便宏基因组"
 SCOPE = "microbiomerepo_sandpiper_gtdb_r232_healthy_control_exploratory"
 METHOD = (f"SingleM / GTDB R232；参考为Sandpiper 2.0.1谱（pipe小版本未公布），待测SingleM {TARGET_VERSION}"
-          f"与{METAPACKAGE}；分类到种的覆盖度内归一化")
+          f"与{METAPACKAGE}；待测按参考的截断阈值截断后，分类到种的覆盖度内归一化")
 LIMITATIONS = (
     "参考人群按MicrobiomeRepo整理的healthy_control标签、成年和明确当前不用抗生素筛选；这些字段部分由原文全文或摘要"
     "自动提取并附置信度，不等同于经完整临床筛查的正常人群或合格供体。",
-    "参考谱为Sandpiper对公开原始数据的统一SingleM处理（未去宿主），待测为本地去宿主reads；仅用分类到种的覆盖度"
-    "归一化，未分类到种的部分只用于质控，不参与比较。",
+    "参考谱为Sandpiper对公开原始数据的统一SingleM处理（未去宿主），待测为本地去宿主reads；两者按同一截断阈值去掉"
+    "低丰度物种后在分类到种的覆盖度内归一化，未分类到种的部分只用于质控，不参与比较。",
     f"Sandpiper未公布每份谱的SingleM pipe小版本，保持未公布；待测软件固定为SingleM {TARGET_VERSION}与GTDB R232元包"
     f"（{METAPACKAGE}），比较为探索性。",
     "物种按GTDB R232命名，与主分析MetaPhlAn谱及cMD独立谱的命名和定量口径不同，不能相加或互相替代。",
@@ -72,6 +78,13 @@ LIFE_STAGE_LIMITATION = "部分参考个体没有数字年龄，按研究描述�
 PROFILE_COLUMNS = ["clade_name", "coverage", "relative_abundance"]
 _HEADER_FIELDS = {"SingleM": "profiler_version", "taxonomy_database": "database_version", "metapackage": "metapackage"}
 _SUMMARY_FIELDS = ("root_coverage", "species_coverage", "known_species_fraction")
+_QC_KEYS = ("min_known_species_fraction", "min_species", "min_reads", "min_health_condition_confidence",
+            "min_species_relabund", "min_species_coverage")
+_RELATIVE_TOLERANCE = 1e-6
+
+
+class IncompatibleTarget(ValueError):
+    """The target profile was produced by another profiler, database or metapackage."""
 
 
 def reference_dir() -> Path:
@@ -82,6 +95,32 @@ def profiles_dir() -> Path:
     return runtime_path("WGS_MREPO_PROFILES_DIR", "reference-targets", "microbiomerepo")
 
 
+# ------------------------------------------------------------ condensed -> target files
+def _condensed_rows(raw: bytes):
+    rows = [row for row in csv.reader(io.StringIO(raw.decode("utf-8-sig")), delimiter="\t") if row]
+    if not rows or rows[0] != ["sample", "coverage", "taxonomy"]:
+        raise ValueError("unexpected SingleM condensed profile header")
+    if len({row[0] for row in rows[1:]}) > 1:
+        raise ValueError("expected a single-sample condensed profile")
+    parsed = []
+    for row in rows[1:]:
+        if len(row) != 3:
+            raise ValueError("malformed condensed profile row")
+        coverage = finite(row[1])
+        if coverage is None or coverage < 0:
+            raise ValueError("invalid coverage")
+        ranks = [part.strip() for part in row[2].split(";") if part.strip()]
+        if ranks and ranks[0] == "Root":
+            ranks = ranks[1:]
+        parsed.append((coverage, ranks))
+    return parsed
+
+
+def _header(profiler_version: str, metapackage: str, total: float) -> list[str]:
+    return [f"#SingleM {profiler_version}", f"#taxonomy_database {TAXONOMY}", f"#metapackage {metapackage}",
+            f"#root_coverage {total:.10g}"]
+
+
 def profile_from_condensed(raw: bytes, *, profiler_version: str = TARGET_VERSION,
                            metapackage: str = METAPACKAGE) -> bytes:
     """Convert one sample's unfilled SingleM condensed profile into the species target profile.
@@ -89,24 +128,13 @@ def profile_from_condensed(raw: bytes, *, profiler_version: str = TARGET_VERSION
     Coverage in a condensed profile is not cumulative: each line carries only the coverage
     assigned at that rank.  The root coverage is therefore the sum of every line, and a
     species' relative abundance is its coverage over that sum (as in Sandpiper/MicrobiomeRepo).
+    Every species is kept (no truncation here); the header records the full species-level
+    coverage, its share of the root and the full species count for QC.
     """
-    rows = [row for row in csv.reader(io.StringIO(raw.decode("utf-8-sig")), delimiter="\t") if row]
-    if not rows or rows[0] != ["sample", "coverage", "taxonomy"]:
-        raise ValueError("unexpected SingleM condensed profile header")
-    if len({row[0] for row in rows[1:]}) > 1:
-        raise ValueError("expected a single-sample condensed profile")
     total = 0.0
     species: dict[str, float] = {}
-    for row in rows[1:]:
-        if len(row) != 3:
-            raise ValueError("malformed condensed profile row")
-        coverage = finite(row[1])
-        if coverage is None or coverage < 0:
-            raise ValueError("invalid coverage")
+    for coverage, ranks in _condensed_rows(raw):
         total += coverage
-        ranks = [part.strip() for part in row[2].split(";") if part.strip()]
-        if ranks and ranks[0] == "Root":
-            ranks = ranks[1:]
         if ranks and ranks[-1].startswith("s__"):
             lineage = "|".join(ranks)
             if lineage in species:
@@ -115,24 +143,47 @@ def profile_from_condensed(raw: bytes, *, profiler_version: str = TARGET_VERSION
     known = math.fsum(species.values())
     if total <= 0 or known <= 0:
         raise ValueError("no species-level coverage")
-    lines = [f"#SingleM {profiler_version}", f"#taxonomy_database {TAXONOMY}", f"#metapackage {metapackage}",
-             f"#root_coverage {total:.10g}", f"#species_coverage {known:.10g}",
-             f"#known_species_fraction {known / total:.10g}", "\t".join(PROFILE_COLUMNS)]
+    lines = _header(profiler_version, metapackage, total) + [
+        f"#species_coverage {known:.10g}", f"#known_species_fraction {known / total:.10g}",
+        f"#n_species {sum(v > 0 for v in species.values())}", "\t".join(PROFILE_COLUMNS)]
     for lineage, coverage in sorted(species.items(), key=lambda item: (-item[1], item[0])):
         lines.append(f"{lineage}\t{coverage:.10g}\t{100 * coverage / total:.10g}")
     return ("\n".join(lines) + "\n").encode()
 
 
-def read_target(raw: bytes) -> tuple[dict[str, float], dict]:
-    """Species -> % of root coverage, plus the pipeline header; strict, never partial."""
-    profile: dict[str, float] = {}
+def genus_profile_from_condensed(raw: bytes, *, profiler_version: str = TARGET_VERSION,
+                                 metapackage: str = METAPACKAGE) -> bytes:
+    """Filled genus coverage (genus-level lines plus their species), as MicrobiomeRepo's genus table."""
+    total = 0.0
+    genus: dict[str, float] = {}
+    for coverage, ranks in _condensed_rows(raw):
+        total += coverage
+        for index, rank in enumerate(ranks):
+            if rank.startswith("g__"):
+                lineage = "|".join(ranks[:index + 1])
+                genus[lineage] = genus.get(lineage, 0.0) + coverage
+                break
+    if total <= 0 or not genus:
+        raise ValueError("no genus-level coverage")
+    lines = _header(profiler_version, metapackage, total) + ["\t".join(PROFILE_COLUMNS)]
+    for lineage, coverage in sorted(genus.items(), key=lambda item: (-item[1], item[0])):
+        lines.append(f"{lineage}\t{coverage:.10g}\t{100 * coverage / total:.10g}")
+    return ("\n".join(lines) + "\n").encode()
+
+
+# --------------------------------------------------------------------- target parsing
+def _parse_profile(raw: bytes, rank: str = "s__"):
+    """(rows [(lineage, coverage, %)], pipeline header, numeric header); strict, never partial."""
     pipeline = {"profiler": "SingleM"}
-    columns = None
+    numbers: dict[str, float | None] = {}
+    rows, columns, seen = [], None, set()
     for line in raw.decode("utf-8-sig").splitlines():
         if line.startswith("#"):
             key, _, value = line[1:].strip().partition(" ")
             if key in _HEADER_FIELDS:
                 pipeline[_HEADER_FIELDS[key]] = value.strip()
+            elif key in (*_SUMMARY_FIELDS, "n_species"):
+                numbers[key] = finite(value)
             continue
         if not line.strip():
             continue
@@ -142,39 +193,93 @@ def read_target(raw: bytes) -> tuple[dict[str, float], dict]:
             if columns != PROFILE_COLUMNS:
                 raise PopulationReferenceError("invalid_target")
             continue
-        if len(fields) != 3 or not fields[0].rsplit("|", 1)[-1].startswith("s__"):
+        if len(fields) != 3 or not fields[0].rsplit("|", 1)[-1].startswith(rank):
             raise PopulationReferenceError("invalid_target")
-        key = species_key(fields[0])
         coverage, value = finite(fields[1]), finite(fields[2])
-        if (not key or key in profile or coverage is None or coverage < 0
-                or value is None or not 0 <= value <= 100):
+        if (fields[0] in seen or coverage is None or coverage < 0 or value is None or not 0 <= value <= 100):
+            raise PopulationReferenceError("invalid_target")
+        seen.add(fields[0])
+        rows.append((fields[0], coverage, value))
+    if columns is None or not rows:
+        raise PopulationReferenceError("invalid_target")
+    return rows, pipeline, numbers
+
+
+def _close(a, b) -> bool:
+    return a is not None and b is not None and math.isclose(a, b, rel_tol=_RELATIVE_TOLERANCE, abs_tol=1e-9)
+
+
+def _truncation(manifest: dict | None, prefix: str = "species") -> tuple[float, float]:
+    qc = ((manifest or {}).get("selection_criteria") or {}).get("qc") or {}
+    return (finite(qc.get(f"min_{prefix}_relabund")) or 0.0, finite(qc.get(f"min_{prefix}_coverage")) or 0.0)
+
+
+def _kept(rows, min_relabund: float, min_coverage: float):
+    # Relative abundances are written with 10 significant digits: compare with a relative margin.
+    return [(lineage, coverage, value) for lineage, coverage, value in rows
+            if value > 0 and value / 100 >= min_relabund * (1 - 1e-9) and coverage >= min_coverage * (1 - 1e-9)]
+
+
+def profile_summary(raw: bytes, manifest: dict | None = None) -> dict:
+    """Species-resolution QC figures, after checking the header against the table.
+
+    ``known_species_fraction`` is the full (pre-truncation) species share of the root coverage;
+    ``n_species`` counts species left after the reference's truncation floor.
+    """
+    rows, _, numbers = _parse_profile(raw)
+    if any(numbers.get(key) is None for key in _SUMMARY_FIELDS) or numbers["root_coverage"] <= 0:
+        raise PopulationReferenceError("invalid_target")
+    covered = math.fsum(coverage for _, coverage, _ in rows)
+    if (not _close(covered, numbers["species_coverage"])
+            or not _close(numbers["known_species_fraction"], numbers["species_coverage"] / numbers["root_coverage"])
+            or not _close(math.fsum(value for _, _, value in rows), 100 * covered / numbers["root_coverage"])):
+        raise PopulationReferenceError("invalid_target")
+    kept = _kept(rows, *_truncation(manifest))
+    return {"root_coverage": numbers["root_coverage"], "species_coverage": numbers["species_coverage"],
+            "known_species_fraction": numbers["known_species_fraction"],
+            "n_species_full": sum(value > 0 for _, _, value in rows), "n_species": len(kept)}
+
+
+def read_target(raw: bytes, manifest: dict | None = None) -> tuple[dict[str, float], dict]:
+    """Species -> % of root coverage after the reference's truncation floor, plus the pipeline header."""
+    rows, pipeline, _ = _parse_profile(raw)
+    profile: dict[str, float] = {}
+    for lineage, _, value in _kept(rows, *_truncation(manifest)):
+        key = species_key(lineage)
+        if not key or key in profile:
             raise PopulationReferenceError("invalid_target")
         profile[key] = value
-    if columns is None:
-        raise PopulationReferenceError("invalid_target")
     population.normalize(profile)
     return profile, pipeline
 
 
-def profile_summary(raw: bytes) -> dict:
-    """Species-resolution QC figures recorded in the target profile header."""
-    summary: dict = {}
-    for line in raw.decode("utf-8-sig").splitlines():
-        if line.startswith("#"):
-            key, _, value = line[1:].strip().partition(" ")
-            if key in _SUMMARY_FIELDS:
-                summary[key] = finite(value)
-    profile, _ = read_target(raw)
-    summary["n_species"] = sum(value > 0 for value in profile.values())
-    if any(summary.get(key) is None for key in _SUMMARY_FIELDS):
-        raise PopulationReferenceError("invalid_target")
-    return summary
+def read_genus(raw: bytes, min_relabund: float = 0.0, min_coverage: float = 0.0) -> tuple[dict[str, float], dict]:
+    rows, pipeline, _ = _parse_profile(raw, "g__")
+    genus: dict[str, float] = {}
+    for lineage, _, value in _kept(rows, min_relabund, min_coverage):
+        key = lineage.rsplit("|", 1)[-1][3:].replace("_", " ").casefold().strip()
+        if not key or key in genus:
+            raise PopulationReferenceError("invalid_target")
+        genus[key] = value
+    return genus, pipeline
+
+
+def target_check(raw: bytes, manifest: dict):
+    """Reference QC thresholds also gate the target; runs after provenance and pipeline checks."""
+    qc = manifest["selection_criteria"]["qc"]
+    summary = profile_summary(raw, manifest)
+    if (summary["known_species_fraction"] < qc["min_known_species_fraction"]
+            or summary["n_species"] < qc["min_species"]):
+        return {"reason": "target_low_species_resolution", "target_species_resolution": summary,
+                "reference_qc": dict(qc)}
+    return None
 
 
 SPEC = population.ProviderSpec(provider=PROVIDER, version=VERSION, pipeline=PIPELINE,
     target_pipeline=TARGET_PIPELINE, normalization=NORMALIZATION, phenotype=PHENOTYPE,
     population=POPULATION, scope=SCOPE, method=METHOD, reference_dir=reference_dir,
-    profiles_dir=profiles_dir, limitations=LIMITATIONS, short_label=SHORT_LABEL, target_reader=read_target)
+    profiles_dir=profiles_dir, limitations=LIMITATIONS, short_label=SHORT_LABEL,
+    target_reader=read_target, target_check=target_check)
 
 
 def pipeline_matches(pipeline: dict) -> bool:
@@ -182,8 +287,7 @@ def pipeline_matches(pipeline: dict) -> bool:
 
 
 def _valid_qc(qc) -> bool:
-    return (isinstance(qc, dict) and all(finite(qc.get(key)) is not None for key in
-            ("min_known_species_fraction", "min_species", "min_reads", "min_health_condition_confidence")))
+    return isinstance(qc, dict) and all(finite(qc.get(key)) is not None for key in _QC_KEYS)
 
 
 def load_bundle(base: Path):
@@ -202,39 +306,13 @@ def load_bundle(base: Path):
     return result
 
 
-def _low_resolution(sample_id: str, qc: dict):
-    """The reference QC thresholds also gate the target; unreadable targets are left to compare()."""
-    if not valid_sample_id(sample_id):
-        return None
-    try:
-        summary = profile_summary((profiles_dir() / sample_id / "profile.tsv").read_bytes())
-    except (OSError, ValueError, TypeError, UnicodeError):
-        return None
-    if (summary["known_species_fraction"] < qc["min_known_species_fraction"]
-            or summary["n_species"] < qc["min_species"]):
-        return summary
-    return None
-
-
 def compare(sample_id: str, metadata: dict) -> dict:
-    try:
-        criteria = load_bundle(reference_dir())[0]["selection_criteria"]
-    except (OSError, ValueError, TypeError, KeyError, UnicodeError, csv.Error):
-        criteria = None
-    if criteria is not None:
-        summary = _low_resolution(sample_id, criteria["qc"])
-        if summary is not None:
-            reason = "target_low_species_resolution"
-            return {"species": [], "diversity": [], "audit": {
-                "provider": PROVIDER, "status": "unavailable", "configured": True, "generated_by": VERSION,
-                "file": str(reference_dir()), "reference_population": POPULATION, "normalization": NORMALIZATION,
-                "scope": SCOPE, "pipeline": dict(PIPELINE), "short_label": SHORT_LABEL, "method": METHOD,
-                "reason": reason, "reason_cn": REASONS[reason], "display_status": "未建立健康对照",
-                "target_species_resolution": summary, "reference_qc": dict(criteria["qc"])}}
     from .cmd import community_ordination
     result = population.compare(sample_id, metadata, spec=SPEC, loader=load_bundle,
                                 ordination=community_ordination, reasons=REASONS)
-    if criteria is None:
+    try:
+        criteria = load_bundle(reference_dir())[0]["selection_criteria"]
+    except (OSError, ValueError, TypeError, KeyError, UnicodeError, csv.Error):
         return result
     audit = result.get("audit", {})
     audit.update(antibiotics_policy=criteria["antibiotics_current_use"], age_policy=criteria["age_policy"],
@@ -246,3 +324,39 @@ def compare(sample_id: str, metadata: dict) -> dict:
         if criteria["age_policy"] == "numeric_or_life_stage":
             limitations.append(LIFE_STAGE_LIMITATION)
     return result
+
+
+# ------------------------------------------------------------- target for GTDB MR scores
+def load_target(sample_id: str, metadata: dict, truncation: dict):
+    """Validated SingleM species and genus profiles (% of root coverage) for the GTDB MR scores.
+
+    ``truncation`` holds ``species`` / ``genus`` floors ({"min_relabund", "min_coverage"}) of the
+    MR reference bundle.  Raises FileNotFoundError / PermissionError, IncompatibleTarget or
+    ValueError like the cMD target loader.
+    """
+    if not valid_sample_id(sample_id):
+        raise ValueError("invalid_target")
+    folder = profiles_dir() / sample_id
+    raw = (folder / "profile.tsv").read_bytes()
+    genus_raw = (folder / "genus_profile.tsv").read_bytes()
+    provenance = json.loads((folder / "provenance.json").read_bytes())
+    if (not isinstance(provenance, dict) or provenance.get("sample_id") != sample_id
+            or provenance.get("profile_sha256") != digest(raw)
+            or provenance.get("genus_profile_sha256") != digest(genus_raw)
+            or provenance.get("normalization") != NORMALIZATION):
+        raise ValueError("invalid_target")
+    species_floor = truncation.get("species", {})
+    genus_floor = truncation.get("genus", {})
+    rows, header, _ = _parse_profile(raw)
+    _, genus_header = read_genus(genus_raw)
+    if provenance.get("pipeline") != dict(TARGET_PIPELINE) or header != dict(TARGET_PIPELINE) or genus_header != header:
+        raise IncompatibleTarget("incompatible_pipeline")
+    species: dict[str, float] = {}
+    for lineage, _, value in _kept(rows, finite(species_floor.get("min_relabund")) or 0.0,
+                                   finite(species_floor.get("min_coverage")) or 0.0):
+        species[species_key(lineage)] = value
+    genus, _ = read_genus(genus_raw, finite(genus_floor.get("min_relabund")) or 0.0,
+                          finite(genus_floor.get("min_coverage")) or 0.0)
+    prepared = provenance.get("comparison_metadata", {})
+    merged = {**(prepared if isinstance(prepared, dict) else {}), **(metadata or {})}
+    return species, genus, merged, digest(raw)

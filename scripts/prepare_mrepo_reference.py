@@ -5,6 +5,14 @@ Inputs (one directory): ``catalog_sample_metadata_wide.parquet`` and
 The output has the same audited layout as the cMD bundle (manifest.json, metadata.tsv,
 species_abundance.tsv) and is validated by ``wgs_agent.reporting.mrepo.load_bundle``.
 Requires pyarrow (``.venv/bin/python -m pip install pyarrow``); it is only needed here.
+
+The MicrobiomeRepo export drops species rows below a relative-abundance / coverage floor
+(currently 0.001 and 0.35).  The floor is detected from the source and stored in
+``selection_criteria.qc`` so that the target profile is truncated the same way.
+``known_species_fraction`` is ``1 - unassigned_at_species`` (the truncated tail still
+counts as species-level coverage).
+
+The selection helpers (``select_subjects``) are shared with the GTDB MR bundle builders.
 """
 from __future__ import annotations
 
@@ -15,6 +23,7 @@ import json
 import math
 from pathlib import Path
 import re
+import statistics
 import sys
 import tempfile
 
@@ -25,20 +34,34 @@ from wgs_agent.reporting.population_reference import (
 
 METADATA_FILE = "catalog_sample_metadata_wide.parquet"
 SPECIES_FILE = "all_samples_species_long.parquet"
+GENUS_FILE = "all_samples_genus_long.parquet"
 METADATA_COLUMNS = (
     "sample_key", "study_accession", "biosample_accession", "secondary_sample", "body_site_code", "sample_type",
     "has_dna", "release_retired", "package_added", "health_condition", "health_condition__confidence",
     "health_condition__route", "health_condition_detail", "health_condition_name", "age_at_collection_days",
-    "age_category", "age_category_basis", "sex", "country", "bmi", "antibiotic_exposure", "person_key",
-    "days_since_first_sample", "collection_date", "seq_reads", "seq_gbp",
+    "age_at_collection_days__confidence", "age_category", "age_category_basis", "sample_life_stage", "sex", "country",
+    "bmi", "antibiotic_exposure", "antibiotic_exposure__confidence", "intervention", "intervention_detail",
+    "medication", "family_role", "in_infant_catalog", "person_key", "days_since_first_sample", "collection_date",
+    "seq_reads", "seq_gbp",
 )
-SPECIES_COLUMNS = ("sample_key", "species", "relabund", "taxonomy_db", "taxonomy_version", "sandpiper_version")
+SPECIES_COLUMNS = ("sample_key", "species", "relabund", "coverage", "taxonomy_db", "taxonomy_version", "sandpiper_version")
 EXPECTED_PROFILE_SOURCE = ("GTDB", "R232", "2.0.1")
 UNASSIGNED = "unassigned_at_species"
+UNASSIGNED_GENUS = "unassigned_at_genus"
 # Currently pregnant or lactating; "non-pregnant" and "pregnancy history" do not exclude.
 PREGNANCY = re.compile(r"(?<!non-)(?<!non )(?<!not )\bpregnan(?!cy history)|lactat|postpartum|breastfeeding mother"
                        r"|(?<!未)孕期|哺乳期", re.I)
+INTERVENTION_DETAIL = re.compile(r"antibiotic|bowel|deworm", re.I)
+# Medication classes that indicate a treated condition or directly perturb the gut microbiome.
+DISEASE_MEDICATION = re.compile(
+    r"antidiabetic|laxative|(?<![a-z])ppi(?![a-z])|antidepressant|antipsychotic|statin|antihypertensive", re.I)
+NON_ADULT_STAGES = frozenset({"neonate", "infant", "child", "adolescent"})
+MAXIMUM_AGE = 90
+MIN_FIELD_CONFIDENCE = 0.7
+# A minimum relabund at or above this means the export was truncated at that floor.
+TRUNCATION_DETECTION_FLOOR = 1e-4
 DAYS_PER_YEAR = 365.25
+_DATE = re.compile(r"^\s*(\d{4})(?:-(\d{1,2})(?:-(\d{1,2}))?)?")
 # ISO 3166-1 alpha-2 -> alpha-3, as used by cMD.  Alpha-3 also keeps Namibia ("NA") from
 # being read as a missing value.  Codes outside this table are left blank and counted.
 COUNTRY_ALPHA3 = dict(item.split(":") for item in (
@@ -57,10 +80,11 @@ COUNTRY_ALPHA3 = dict(item.split(":") for item in (
 
 def _pyarrow():
     try:
+        import pyarrow.compute as pc
         import pyarrow.parquet as pq
     except ImportError as exc:  # pragma: no cover - environment dependent
-        raise RuntimeError("prepare_mrepo_reference.py 需要 pyarrow：.venv/bin/python -m pip install pyarrow") from exc
-    return pq
+        raise RuntimeError("MicrobiomeRepo 建包需要 pyarrow：.venv/bin/python -m pip install pyarrow") from exc
+    return pq, pc
 
 
 def _sha256(path: Path) -> str:
@@ -87,12 +111,21 @@ def _version_key(value: str):
     return tuple(int(part) if part.isdigit() else 0 for part in re.split(r"[.\-]", value or "0"))
 
 
-def eligibility(row: dict, *, antibiotics_policy: str, age_policy: str, min_health_confidence: float):
+def collection_start(value) -> tuple:
+    """Comparable start date of a mixed-format collection date ('2016/2017', '2013-01/2014-05', '2018')."""
+    match = _DATE.match(_text(value).split("/")[0])
+    if not match:
+        return (math.inf,)
+    return (int(match[1]), int(match[2] or 1), int(match[3] or 1))
+
+
+def eligibility(row: dict, *, antibiotics_policy: str, age_policy: str, min_health_confidence: float,
+                conditions=(mrepo.PHENOTYPE,), check_medication: bool = True):
     """Return None when the metadata row is eligible, else the first failing criterion."""
     if row.get("release_retired") not in (None, ""):
         return "retired"
-    if row.get("body_site_code") != "gut_stool" or row.get("health_condition") != mrepo.PHENOTYPE:
-        return "not_healthy_stool"
+    if row.get("body_site_code") != "gut_stool" or row.get("health_condition") not in conditions:
+        return "not_selected_condition"
     if row.get("sample_type") != "specimen":
         return "not_specimen"
     if row.get("has_dna") is not True:
@@ -102,33 +135,54 @@ def eligibility(row: dict, *, antibiotics_policy: str, age_policy: str, min_heal
         return "low_health_label_confidence"
     if PREGNANCY.search(_text(row.get("health_condition_detail")) + " " + _text(row.get("health_condition_name"))):
         return "pregnancy_or_lactation"
+    intervention = _text(row.get("intervention")).casefold()
+    if intervention and intervention != "no_intervention":
+        return "intervention"
+    if INTERVENTION_DETAIL.search(_text(row.get("intervention_detail"))):
+        return "intervention_detail"
+    if check_medication and DISEASE_MEDICATION.search(_text(row.get("medication"))):
+        return "disease_medication"
+    if _text(row.get("family_role")).casefold() == "mother" and row.get("in_infant_catalog") is True:
+        return "perinatal_mother"
+    if (_text(row.get("sample_life_stage")).casefold() in NON_ADULT_STAGES
+            or _text(row.get("age_category")).casefold() == "child"):
+        return "non_adult_life_stage"
     days = _number(row.get("age_at_collection_days"))
     if days is not None:
         if days < 18 * DAYS_PER_YEAR:
             return "under_18"
+        if days > MAXIMUM_AGE * DAYS_PER_YEAR:
+            return "over_90"
+        age_confidence = _number(row.get("age_at_collection_days__confidence"))
+        if age_policy == "numeric" and (age_confidence is None or age_confidence < MIN_FIELD_CONFIDENCE):
+            return "low_age_confidence"
     elif not (age_policy == "numeric_or_life_stage" and row.get("age_category") in {"adult", "elderly"}):
         return "age_unknown"
     antibiotics = _text(row.get("antibiotic_exposure")).casefold()
     if antibiotics == "yes" or (antibiotics_policy == "no" and antibiotics != "no"):
         return "antibiotics"
+    if antibiotics_policy == "no":
+        antibiotics_confidence = _number(row.get("antibiotic_exposure__confidence"))
+        if antibiotics_confidence is None or antibiotics_confidence < MIN_FIELD_CONFIDENCE:
+            return "low_antibiotics_confidence"
     # The bundle loader treats NA/unknown/none as missing, so such identities cannot be used.
     if not all(present(row.get(key)) for key in ("study_accession", "person_key", "sample_key")):
         return "missing_identity"
     return None
 
 
-def read_candidates(metadata_path: Path, **criteria) -> tuple[list[dict], dict]:
-    pq = _pyarrow()
+def read_candidates(metadata_path: Path, *, conditions=(mrepo.PHENOTYPE,), **criteria) -> tuple[list[dict], dict]:
+    pq, _ = _pyarrow()
     names = set(pq.read_schema(metadata_path).names)
     missing = [c for c in METADATA_COLUMNS if c not in names]
     if missing:
         raise ValueError("MicrobiomeRepo metadata lacks columns: " + ", ".join(missing))
     table = pq.read_table(metadata_path, columns=list(METADATA_COLUMNS),
-                          filters=[("body_site_code", "=", "gut_stool"), ("health_condition", "=", mrepo.PHENOTYPE)])
+                          filters=[("body_site_code", "=", "gut_stool"), ("health_condition", "in", list(conditions))])
     excluded: dict[str, int] = {}
     candidates, seen = [], set()
     for row in table.to_pylist():
-        reason = eligibility(row, **criteria)
+        reason = eligibility(row, conditions=conditions, **criteria)
         if not reason and row["sample_key"] in seen:
             reason = "duplicate_sample_record"
         if reason:
@@ -139,8 +193,21 @@ def read_candidates(metadata_path: Path, **criteria) -> tuple[list[dict], dict]:
     return candidates, excluded
 
 
+def detect_truncation(path: Path, column: str, unassigned: str) -> dict:
+    """Relative-abundance / coverage floor of a MicrobiomeRepo long table (0 = not truncated)."""
+    pq, pc = _pyarrow()
+    table = pq.read_table(path, columns=[column, "relabund", "coverage"])
+    keep = pc.not_equal(table[column], unassigned)
+    observed_relabund = pc.min(pc.filter(table["relabund"], keep)).as_py()
+    observed_coverage = pc.min(pc.filter(table["coverage"], keep)).as_py()
+    truncated = observed_relabund is not None and observed_relabund >= TRUNCATION_DETECTION_FLOOR
+    return {"observed_min_relabund": observed_relabund, "observed_min_coverage": observed_coverage,
+            "min_relabund": float(observed_relabund) if truncated else 0.0,
+            "min_coverage": float(observed_coverage or 0.0) if truncated else 0.0}
+
+
 def read_profiles(species_path: Path, keys: set[str]) -> dict[str, dict]:
-    pq = _pyarrow()
+    pq, _ = _pyarrow()
     names = set(pq.read_schema(species_path).names)
     if any(c not in names for c in SPECIES_COLUMNS):
         raise ValueError("MicrobiomeRepo species table lacks required columns")
@@ -150,11 +217,12 @@ def read_profiles(species_path: Path, keys: set[str]) -> dict[str, dict]:
     if sources and sources != {EXPECTED_PROFILE_SOURCE}:
         raise ValueError(f"unexpected profile source {sorted(sources)}; expected {EXPECTED_PROFILE_SOURCE}")
     profiles: dict[str, dict] = {}
-    for sample, name, value in zip(columns["sample_key"], columns["species"], columns["relabund"]):
+    for sample, name, value, coverage in zip(columns["sample_key"], columns["species"], columns["relabund"],
+                                             columns["coverage"]):
         number = _number(value)
         if number is None or number < 0:
             raise ValueError(f"invalid relative abundance for {sample}")
-        entry = profiles.setdefault(sample, {"species": {}, "names": {}, "unassigned": 0.0})
+        entry = profiles.setdefault(sample, {"species": {}, "coverage": {}, "names": {}, "unassigned": 0.0})
         if name == UNASSIGNED:
             entry["unassigned"] += number
             continue
@@ -164,6 +232,7 @@ def read_profiles(species_path: Path, keys: set[str]) -> dict[str, dict]:
         if key in entry["species"]:
             raise ValueError(f"duplicate species {name!r} in {sample}")
         entry["species"][key] = number
+        entry["coverage"][key] = _number(coverage)
         entry["names"][key] = str(name)
     return profiles
 
@@ -173,10 +242,11 @@ def quality(profile: dict | None, row: dict, *, min_known_species_fraction: floa
     if profile is None:
         return "missing_profile", None
     known = math.fsum(profile["species"].values())
-    total = known + profile["unassigned"]
-    if known <= 0 or total <= 0:
+    if known <= 0:
         return "no_species_coverage", None
-    fraction = known / total
+    # The export drops species below the truncation floor, so their coverage is neither listed
+    # nor unassigned: the true species-level share is 1 - unassigned.
+    fraction = min(1.0, max(0.0, 1.0 - profile["unassigned"]))
     detected = sum(v > 0 for v in profile["species"].values())
     reads = _number(row.get("seq_reads"))
     if fraction < min_known_species_fraction:
@@ -185,58 +255,28 @@ def quality(profile: dict | None, row: dict, *, min_known_species_fraction: floa
         return "too_few_species", None
     if reads is None or reads < min_reads:
         return "low_or_unknown_depth", None
-    return None, {"known_species_fraction": fraction, "n_species_detected": detected, "species_sum": known}
+    return None, {"known_species_fraction": fraction, "n_species_detected": detected, "species_sum": known,
+                  "truncated_tail": max(0.0, fraction - known)}
 
 
 def _priority(row):
     days = _number(row.get("days_since_first_sample"))
-    return (days if days is not None else math.inf, _text(row.get("collection_date")) or "~", row["sample_key"])
+    return (days if days is not None else math.inf, collection_start(row.get("collection_date")), row["sample_key"])
 
 
-def _criteria(args: dict) -> dict:
-    return {"minimum_age": 18, "age_policy": args["age_policy"], "health_condition": mrepo.PHENOTYPE,
-            "body_site_code": "gut_stool", "sample_type": "specimen", "nucleic_acid": "DNA",
-            "antibiotics_current_use": args["antibiotics_policy"],
-            "exclude_pregnancy_or_lactation": True, "exclude_retired_records": True,
-            "deduplicate_by": ["study_id", "subject_id"],
-            "identity": "study_accession + MicrobiomeRepo person_key (person_key is only unique within a study)",
-            "repeat_selection": "earliest days_since_first_sample, then collection_date, then sample_key, among QC-passing profiles",
-            "qc": {"min_health_condition_confidence": args["min_health_confidence"],
-                   "min_known_species_fraction": args["min_known_species_fraction"],
-                   "min_species": args["min_species"], "min_reads": args["min_reads"]}}
-
-
-def build(source_dir: Path, output: Path, *, source_version: str, stratify_by=(), age_band_boundaries=DEFAULT_AGE_BANDS,
-          antibiotics_policy="no", age_policy="numeric", min_health_confidence=0.7,
-          min_known_species_fraction=0.5, min_species=10, min_reads=1_000_000):
-    stratify_by, age_band_boundaries = list(stratify_by), [float(v) for v in age_band_boundaries]
-    validate_stratification(stratify_by, age_band_boundaries)
-    if antibiotics_policy not in mrepo.ANTIBIOTICS_POLICIES or age_policy not in mrepo.AGE_POLICIES:
-        raise ValueError("unknown selection policy")
-    if not str(source_version).strip():
-        raise ValueError("source version required")
-    metadata_path, species_path = source_dir / METADATA_FILE, source_dir / SPECIES_FILE
-    source_files = {path.name: {"sha256": _sha256(path), "bytes": path.stat().st_size}
-                    for path in (metadata_path, species_path)}
-    criteria = _criteria(dict(antibiotics_policy=antibiotics_policy, age_policy=age_policy,
-                              min_health_confidence=min_health_confidence,
-                              min_known_species_fraction=min_known_species_fraction,
-                              min_species=min_species, min_reads=min_reads))
-    if output.exists():
-        manifest = mrepo.load_bundle(output)[0]
-        same = (manifest.get("selection_criteria") == criteria and manifest.get("stratify_by") == stratify_by
-                and manifest.get("age_band_boundaries") == age_band_boundaries
-                and manifest.get("source_files") == source_files
-                and manifest.get("source_package_version") == source_version)
-        if not same:
-            raise ValueError("output already holds a bundle built with different inputs; choose a new directory")
-        return {"status": "already_built", "n_subjects": manifest["n_subjects"], "output": str(output)}
-
-    candidates, excluded = read_candidates(metadata_path, antibiotics_policy=antibiotics_policy,
-                                           age_policy=age_policy, min_health_confidence=min_health_confidence)
-    if len(candidates) < 30:
-        raise ValueError("insufficient eligible independent controls")
-    profiles = read_profiles(species_path, {row["sample_key"] for row in candidates})
+def select_subjects(source_dir: Path, *, conditions=(mrepo.PHENOTYPE,), antibiotics_policy="no", age_policy="numeric",
+                    min_health_confidence=0.7, min_known_species_fraction=0.5, min_species=10, min_reads=1_000_000,
+                    check_medication=True, countries=None):
+    """Eligible, QC-passing, one-per-subject rows (earliest sample) plus their species profiles."""
+    candidates, excluded = read_candidates(
+        source_dir / METADATA_FILE, conditions=tuple(conditions), antibiotics_policy=antibiotics_policy,
+        age_policy=age_policy, min_health_confidence=min_health_confidence, check_medication=check_medication)
+    if countries:
+        wanted = {code.upper() for code in countries}
+        kept = [row for row in candidates if COUNTRY_ALPHA3.get(_text(row.get("country")).upper()) in wanted]
+        excluded["other_country"] = len(candidates) - len(kept)
+        candidates = kept
+    profiles = read_profiles(source_dir / SPECIES_FILE, {row["sample_key"] for row in candidates}) if candidates else {}
     passing = []
     for row in candidates:
         reason, summary = quality(profiles.get(row["sample_key"]), row,
@@ -253,14 +293,69 @@ def build(source_dir: Path, output: Path, *, source_version: str, stratify_by=()
             excluded["repeat_sample_same_subject"] = excluded.get("repeat_sample_same_subject", 0) + 1
         else:
             selected[key] = row
+    return selected, profiles, excluded, len(candidates)
+
+
+def _criteria(args: dict, truncation: dict) -> dict:
+    return {"minimum_age": 18, "maximum_age": MAXIMUM_AGE, "age_policy": args["age_policy"],
+            "health_condition": mrepo.PHENOTYPE, "body_site_code": "gut_stool", "sample_type": "specimen",
+            "nucleic_acid": "DNA", "antibiotics_current_use": args["antibiotics_policy"],
+            "exclude_pregnancy_or_lactation": True, "exclude_retired_records": True,
+            "exclude_interventions": "intervention not empty/no_intervention, or intervention_detail ~ antibiotic|bowel|deworm",
+            "exclude_disease_medication": DISEASE_MEDICATION.pattern,
+            "exclude_perinatal_mothers": "family_role=mother in the infant catalog",
+            "exclude_non_adult_life_stage": sorted(NON_ADULT_STAGES) + ["age_category=child"],
+            "min_age_confidence": MIN_FIELD_CONFIDENCE if args["age_policy"] == "numeric" else None,
+            "min_antibiotics_confidence": MIN_FIELD_CONFIDENCE if args["antibiotics_policy"] == "no" else None,
+            "deduplicate_by": ["study_id", "subject_id"],
+            "identity": "study_accession + MicrobiomeRepo person_key (person_key is only unique within a study)",
+            "repeat_selection": ("earliest days_since_first_sample, then collection start date "
+                                 "(mixed formats parsed), then sample_key, among QC-passing profiles"),
+            "qc": {"min_health_condition_confidence": args["min_health_confidence"],
+                   "min_known_species_fraction": args["min_known_species_fraction"],
+                   "known_species_fraction": "1 - unassigned_at_species",
+                   "min_species": args["min_species"], "min_reads": args["min_reads"],
+                   "min_species_relabund": truncation["min_relabund"],
+                   "min_species_coverage": truncation["min_coverage"]}}
+
+
+def build(source_dir: Path, output: Path, *, source_version: str, stratify_by=(), age_band_boundaries=DEFAULT_AGE_BANDS,
+          antibiotics_policy="no", age_policy="numeric", min_health_confidence=0.7,
+          min_known_species_fraction=0.5, min_species=10, min_reads=1_000_000):
+    stratify_by, age_band_boundaries = list(stratify_by), [float(v) for v in age_band_boundaries]
+    validate_stratification(stratify_by, age_band_boundaries)
+    if antibiotics_policy not in mrepo.ANTIBIOTICS_POLICIES or age_policy not in mrepo.AGE_POLICIES:
+        raise ValueError("unknown selection policy")
+    if not str(source_version).strip():
+        raise ValueError("source version required")
+    metadata_path, species_path = source_dir / METADATA_FILE, source_dir / SPECIES_FILE
+    source_files = {path.name: {"sha256": _sha256(path), "bytes": path.stat().st_size}
+                    for path in (metadata_path, species_path)}
+    truncation = detect_truncation(species_path, "species", UNASSIGNED)
+    options = dict(antibiotics_policy=antibiotics_policy, age_policy=age_policy,
+                   min_health_confidence=min_health_confidence,
+                   min_known_species_fraction=min_known_species_fraction, min_species=min_species, min_reads=min_reads)
+    criteria = _criteria(options, truncation)
+    if output.exists():
+        manifest = mrepo.load_bundle(output)[0]
+        same = (manifest.get("selection_criteria") == criteria and manifest.get("stratify_by") == stratify_by
+                and manifest.get("age_band_boundaries") == age_band_boundaries
+                and manifest.get("source_files") == source_files
+                and manifest.get("source_package_version") == source_version)
+        if not same:
+            raise ValueError("output already holds a bundle built with different inputs; choose a new directory")
+        return {"status": "already_built", "n_subjects": manifest["n_subjects"], "output": str(output)}
+
+    selected, profiles, excluded, n_candidates = select_subjects(source_dir, **options)
     if len(selected) < 30:
         raise ValueError("insufficient eligible independent controls")
 
-    labels, matrix, names, unmapped_countries = [], {}, {}, 0
+    labels, matrix, names, unmapped_countries, tails = [], {}, {}, 0, []
     for (study, person), row in sorted(selected.items()):
         sid = f"{study}::{row['sample_key']}"
         profile = profiles[row["sample_key"]]
         total = row["species_sum"]
+        tails.append(row["truncated_tail"])
         matrix[sid] = {k: 100 * v / total for k, v in profile["species"].items() if v > 0}
         for key in matrix[sid]:
             name = profile["names"][key]
@@ -275,7 +370,8 @@ def build(source_dir: Path, output: Path, *, source_version: str, stratify_by=()
         labels.append({
             "sample_id": sid, "original_sample_id": row["sample_key"], "subject_id": person, "study_id": study,
             "phenotype": mrepo.PHENOTYPE, "source_runs": "",
-            "source_samples": ",".join(v for v in (_text(row.get("biosample_accession")), _text(row.get("secondary_sample"))) if v),
+            "source_samples": ",".join(v for v in (_text(row.get("sample_key")), _text(row.get("biosample_accession")),
+                                                   _text(row.get("secondary_sample"))) if v),
             "age": age, "age_category": _text(row.get("age_category")), "age_source": _text(row.get("age_category_basis")),
             "sex": _text(row.get("sex")), "country": country, "BMI": _text(row.get("bmi")), "body_site": "stool",
             "age_band": age_band(age, age_band_boundaries) if age else "",
@@ -321,9 +417,11 @@ def build(source_dir: Path, output: Path, *, source_version: str, stratify_by=()
             "stratify_by": stratify_by, "age_band_boundaries": age_band_boundaries,
             "stratum_subject_counts": counts, "depth_distribution": depth_distribution(labels),
             "selection_criteria": criteria,
+            "truncation": {"species": truncation,
+                           "truncated_tail_fraction": {"mean": statistics.fmean(tails), "median": statistics.median(tails)}},
             "n_subjects": len(labels), "n_species": len(features), "n_studies": len({r["study_id"] for r in labels}),
             "n_numeric_age": sum(bool(r["age"]) for r in labels), "n_country_unmapped": unmapped_countries,
-            "n_candidate_records": len(candidates), "exclusions": dict(sorted(excluded.items())),
+            "n_candidate_records": n_candidates, "exclusions": dict(sorted(excluded.items())),
             "limitations": list(mrepo.LIMITATIONS),
             "files": {name: mrepo.digest((stage / name).read_bytes()) for name in ("metadata.tsv", "species_abundance.tsv")},
         }
