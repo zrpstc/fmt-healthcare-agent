@@ -113,26 +113,30 @@ class Context:
         return rows if isinstance(rows, list) else []
 
     def healthy_by_key(self) -> dict[str, dict]:
+        named = [(row, str(row.get("species") or row.get("name") or row.get("label") or "")) for row in self.healthy_rows]
+        named = [(row, name) for row, name in named if name]
         result = {}
-        for row in self.healthy_rows:
-            name = row.get("species") or row.get("name") or row.get("label")
-            if name:
-                result[canonical(str(name))] = row
-        if self.reference_provider == "microbiomerepo":
-            # GTDB R232 rows are also reachable by the MetaPhlAn spelling used elsewhere in the
-            # report ("blautia a wexlerae" -> "blautia wexlerae"; "phocaeicola vulgatus" ->
-            # "bacteroides vulgatus").  An exact key always wins; when GTDB splits one MetaPhlAn
-            # species into several clades, the most abundant row (rows are sorted) is used.
-            from wgs_agent.reporting.disease_risk import GTDB_TO_MPA
-            for row in self.healthy_rows:
-                name = row.get("species") or row.get("name") or row.get("label")
-                if not name:
-                    continue
-                tokens = str(name).replace("_", " ").casefold().split()
-                stripped = " ".join(t for i, t in enumerate(tokens) if i == 0 or not (len(t) <= 2 and t.isalpha()))
-                for alias in (stripped, GTDB_TO_MPA.get(stripped, "")):
-                    if alias:
-                        result.setdefault(canonical(alias), row)
+        if self.reference_provider != "microbiomerepo":
+            for row, name in named:
+                result[canonical(name)] = row
+            return result
+        # GTDB R232 rows are also reachable by the MetaPhlAn spelling used elsewhere in the report
+        # ("blautia a wexlerae" -> "blautia wexlerae"; "roseburia rectalis" -> "eubacterium rectale").
+        # A detected exact row locks its key; an undetected (0 %) exact row must not block a
+        # detected GTDB branch of the same MetaPhlAn species, so it only fills keys left over.
+        # Where GTDB splits a species, the most abundant branch is used.
+        from wgs_agent.reporting.gtdb_names import mpa_name, strip_suffix
+        named.sort(key=lambda item: -(finite(item[0].get("abundance")) or 0.0))
+        for row, name in named:
+            if (finite(row.get("abundance")) or 0.0) > 0:
+                result.setdefault(canonical(name), row)
+        for row, name in named:
+            if (finite(row.get("abundance")) or 0.0) > 0:
+                for alias in (strip_suffix(name), mpa_name(name)):
+                    result.setdefault(canonical(alias), row)
+        for row, name in named:
+            for alias in (name, strip_suffix(name), mpa_name(name)):
+                result.setdefault(canonical(alias), row)
         return result
 
     @property

@@ -226,5 +226,9 @@ def method_rows(ctx: Context) -> list[tuple[str, str]]:
             "特征分=富集菌平均对数丰度−缺失菌平均对数丰度；按研究分组交叉验证 AUC≥0.65 的疾病才展示。"
             "“更接近健康对照”表示特征分不高于对照中位数，“与患者群体较接近”表示不低于患者中位数且高于75%的对照。")))
     if audit.get("source_package_version"):
-        rows.append(("人群模型来源", f"curatedMetagenomicData {audit['source_package_version']}，MetaPhlAn 3 / v30 物种谱，与健康对照使用同一份独立待测谱。"))
+        if ctx.reference_provider == "microbiomerepo":
+            rows.append(("人群模型来源", f"curatedMetagenomicData {audit['source_package_version']}，MetaPhlAn 3 / v30 物种谱；"
+                         "人群模型使用独立的 MetaPhlAn 3 待测谱，健康对照另用 MicrobiomeRepo 的 SingleM / GTDB R232 谱，两者口径不同。"))
+        else:
+            rows.append(("人群模型来源", f"curatedMetagenomicData {audit['source_package_version']}，MetaPhlAn 3 / v30 物种谱，与健康对照使用同一份独立待测谱。"))
     return rows

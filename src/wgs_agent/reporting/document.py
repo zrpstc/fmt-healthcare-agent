@@ -130,6 +130,18 @@ def _measurement_type(row: dict, parent: dict, fallback: str) -> str:
     return fallback
 
 
+def _zero_width_absent(row) -> bool:
+    """MicrobiomeRepo rows absent from the target whose reference P5 and P95 are both 0.
+
+    GTDB references carry thousands of rare species; such rows carry no information about the
+    sample and only inflate the report evidence.  They stay in ``healthy_comparison`` (and its
+    counts); cMD rows are never dropped.
+    """
+    if not isinstance(row, dict) or row.get("generated_by") != "mrepo-reference-v1":
+        return False
+    return all(finite(row.get(key)) == 0 for key in ("abundance", "p5", "p95"))
+
+
 def build_document(
     sample_id: str,
     species: dict,
@@ -267,6 +279,8 @@ def build_document(
 
     healthy_comparison = inputs.get("healthy_comparison") or {}
     for row in records(healthy_comparison, "species"):
+        if _zero_width_absent(row):
+            continue
         add("healthy_species", "HS", row, "taxonomic_estimate")
     for row in records(healthy_comparison, "diversity"):
         add("healthy_diversity", "HV", row, "calculated")

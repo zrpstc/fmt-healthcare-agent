@@ -60,10 +60,16 @@ def _get_cn_name(raw_name: str) -> str:
         return ""
 
 
+def _reference_label() -> str:
+    """Short name of the configured healthy-population provider."""
+    from wgs_agent.reporting.reference import configured_provider
+    return {"microbiomerepo": "MicrobiomeRepo（SingleM / GTDB R232）"}.get(configured_provider(), "cMD")
+
+
 def _load_and_compare(
     sample_id: str,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
-    """加载主分析物种；健康比较由独立cMD工具完成。"""
+    """加载主分析物种；健康比较由所配置参考来源（cMD或MicrobiomeRepo）的独立工具完成。"""
     from wgs_agent.pipeline.report_data import (
         compare_species_with_reference,
         load_species_data,
@@ -296,7 +302,7 @@ class LoadSpeciesDataTool(BaseTool):
             # 可读摘要
             text = (
                 f"样本 {sid}: 共检测 {stats['n_total']} 种物种\n"
-                "主分析谱不直接判健康高低；cMD对照请使用compare_reference。\n\n"
+                f"主分析谱不直接判健康高低；{_reference_label()}对照请使用compare_reference。\n\n"
                 f"Top 10 丰度物种:\n"
                 + "\n".join(
                     f"  {s['species']} ({s['chinese_name']}) "

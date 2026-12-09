@@ -39,7 +39,7 @@ from .sections import (
 from .sections.context import Context
 from .sections.panel import watch_species
 
-BUILDER_VERSION = "consumer-web-builder-v7"
+BUILDER_VERSION = "consumer-web-builder-v8"
 SCHEMA_VERSION = "consumer-report/1"
 
 
@@ -124,6 +124,26 @@ def _cohort_bundle_hash() -> str:
             parts.append(hashlib.sha256((directory() / "manifest.json").read_bytes()).hexdigest())
         except OSError:
             parts.append(missing)
+    return "|".join(parts)
+
+
+def _reference_summary() -> str:
+    """Healthy-comparison provider and the reference / MR bundles it reads, for the cache key."""
+    from wgs_agent.reporting import diet_nutrition, disease_risk
+    from wgs_agent.reporting.reference import configured_provider, provider_module
+    provider = configured_provider()
+    parts = [provider]
+    directories = [("mrepo-disease-risk", disease_risk.mrepo_bundle_dir), ("mrepo-diet", diet_nutrition.mrepo_bundle_dir)]
+    try:
+        directories.insert(0, ("healthy", provider_module(provider).reference_dir))
+    except KeyError:
+        parts.append("unsupported-provider")
+    for name, directory in directories:
+        try:
+            base = directory()
+            parts.append(name + ":" + (hashlib.sha256((base / "manifest.json").read_bytes()).hexdigest() if base else "unset"))
+        except OSError:
+            parts.append(name + ":missing")
     return "|".join(parts)
 
 
@@ -433,7 +453,7 @@ def build_report(
     cache_key = hashlib.sha256(
         "|".join([
             source_hash, BUILDER_VERSION, "1", glossary.version,
-            glossary.review_version(), str(glossary.allow_pending), _cohort_bundle_hash(),
+            glossary.review_version(), str(glossary.allow_pending), _cohort_bundle_hash(), _reference_summary(),
         ]).encode()
     ).hexdigest()
     output_path = results_dir / f"{sample_id}_consumer_report.json"
