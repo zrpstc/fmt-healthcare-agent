@@ -57,6 +57,14 @@ def test_gtdb_names_are_normalised_to_metaphlan_keys():
     assert feats["alpha:richness"] == 2
 
 
+def test_display_latin_keeps_gtdb_placeholder_genera_in_capitals():
+    assert disease_risk.display_latin("genus:uba11524") == "UBA11524"
+    assert disease_risk.display_latin("species:uba11524 sp000437595") == "UBA11524 sp000437595"
+    assert disease_risk.display_latin("genus:cag-41") == "CAG-41"
+    assert disease_risk.display_latin("species:faecousia sp000434635") == "Faecousia sp000434635"
+    assert disease_risk.display_latin("species:phocaeicola vulgatus") == "Bacteroides vulgatus"
+
+
 def test_score_follows_formula_and_population_distributions():
     weights = _weights(
         _disease("T2D", [

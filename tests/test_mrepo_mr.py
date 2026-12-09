@@ -6,6 +6,7 @@ import sys
 
 import pytest
 
+from wgs_agent.consumer_web.format import text_violations
 from wgs_agent.reporting import diet_nutrition, disease_risk, mrepo
 
 ROOT = Path(__file__).parents[1]
@@ -103,6 +104,9 @@ def test_gtdb_disease_bundle_bridges_traits_and_needs_multi_study_patients(bundl
     assert {"species:blautia wexlerae", "genus:phocaeicola", "alpha:shannon"} <= features
     by_id = {d["id"]: d for d in model["diseases"]}
     assert by_id["T2D"]["patients"]["n"] == 40 and by_id["T2D"]["patients"]["n_studies"] == 2
+    # Shown to consumers as is, like the cMD labels: no source or tool name in it.
+    assert by_id["T2D"]["patients"]["label"] == "2型糖尿病"
+    assert text_violations(by_id["T2D"]["patients"]["label"]) == []
     assert by_id["E4_OBESITY"]["patients"] is None  # 40 subjects but a single study
     assert by_id["K11_IBD_STRICT"]["patients"] is None
     assert 0 < by_id["T2D"]["coverage"]["weight_share"] < 1

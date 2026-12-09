@@ -61,7 +61,8 @@ ENDPOINT_GROUPS: dict[str, tuple[str, ...]] = {
     "G6_MS": ("multiple_sclerosis",), "M13_RHEUMA": ("rheumatoid_arthritis",), "L12_PSORIASIS": ("psoriasis",),
     "M13_GOUT": ("gout",), "E4_HYPERLIPNAS": ("hyperlipidaemia",),
 }
-PATIENT_LABELS = {group: label + "（MicrobiomeRepo）" for group, (_c, _r, label) in PATIENT_GROUPS.items()}
+# Shown to consumers as is, like the cMD labels; the source is in the item's provider and the manifest.
+PATIENT_LABELS = {group: label for group, (_c, _r, label) in PATIENT_GROUPS.items()}
 
 
 @dataclass

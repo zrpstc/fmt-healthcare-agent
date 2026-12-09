@@ -39,7 +39,7 @@ from .sections import (
 from .sections.context import Context
 from .sections.panel import watch_species
 
-BUILDER_VERSION = "consumer-web-builder-v9"
+BUILDER_VERSION = "consumer-web-builder-v10"
 SCHEMA_VERSION = "consumer-report/1"
 
 

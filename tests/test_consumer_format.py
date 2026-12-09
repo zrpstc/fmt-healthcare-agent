@@ -57,3 +57,10 @@ def test_forbidden_words_are_detected():
     assert "未提供" in text_violations("未提供")
     assert "PWY-" in text_violations("PWY-6731")
     assert text_violations("肠道菌群的常见组成") == []
+
+
+def test_digits_inside_latin_names_are_not_business_numbers():
+    # GTDB placeholder names carry accession-like digits; they are names, not values.
+    assert business_number_violations("*Faecousia sp000434635*未检出、*UBA11524*偏少") == []
+    assert business_number_violations("*CAG-41*偏多，约12345人") == ["12345"]
+    assert business_number_violations("Faecousia sp000434635未检出") == ["000434635"]

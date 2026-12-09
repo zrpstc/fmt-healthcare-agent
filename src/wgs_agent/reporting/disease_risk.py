@@ -148,11 +148,17 @@ def gtdb_feature_id(kind: str, name: str) -> str:
 
 
 def display_latin(feature: str) -> str:
-    """Latin name to show for a feature, preferring the MetaPhlAn 3 spelling."""
+    """Latin name to show for a feature, preferring the MetaPhlAn 3 spelling.
+
+    GTDB placeholder genera (UBA11524, CAG-41, UMGS1766) are written in capitals.
+    """
     kind, _, name = feature.partition(":")
     if kind == "species":
         name = GTDB_TO_MPA.get(name, name)
-    return " ".join(part.capitalize() if i == 0 else part for i, part in enumerate(name.split()))
+    parts = name.split()
+    if parts:
+        parts[0] = parts[0].upper() if any(ch.isdigit() for ch in parts[0]) else parts[0].capitalize()
+    return " ".join(parts)
 
 
 # ------------------------------------------------------------- features
