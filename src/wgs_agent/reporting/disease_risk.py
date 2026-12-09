@@ -22,6 +22,15 @@ remaining share of evidence weight is recorded per disease.
 
 Training (``train``) runs on the cMD matrices when the bundle is prepared; the
 report only reads the stored bundle (``analyze``).  Plain JSON, no pickles.
+
+GTDB path: when ``WGS_MREPO_DISEASE_RISK_DIR`` names a bundle built by
+``scripts/prepare_mrepo_disease_risk.py`` (MicrobiomeRepo healthy adults, SingleM / GTDB
+R232, species and genus as % of root coverage) and the sample has a SingleM target, the
+traits are matched in GTDB R232 terms (no MetaPhlAn bridge) after the same truncation floor
+as the reference.  Otherwise the cMD bundle and the MetaPhlAn 3 target are used unchanged.
+The two scales are never mixed: a disease without a qualifying MicrobiomeRepo patient cohort
+may carry the cMD patient comparison separately (``patients_cmd``, cMD score on cMD
+distributions).
 """
 from __future__ import annotations
 
@@ -36,6 +45,9 @@ from threading import RLock
 import numpy as np
 
 VERSION = "disease-risk-v1"
+GTDB_VERSION = "disease-risk-gtdb-v1"
+GTDB_TAXONOMY = "GTDB_R232"
+CMD_TAXONOMY = "MetaPhlAn3_v30"
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 WEIGHTS_PATH = PROJECT_ROOT / "knowledge_base" / "disease_mr" / "disease_mr_weights.json"
 PSEUDOCOUNT = 1e-3  # percent; identical to cohort_models
@@ -127,6 +139,14 @@ def feature_id(kind: str, name: str) -> str:
     return f"{kind}:{gtdb_name(name) if kind == 'species' else gtdb_name(name).split()[0]}"
 
 
+def gtdb_feature_id(kind: str, name: str) -> str:
+    """MR trait -> feature in GTDB R232 terms (older GTDB names bridged, no MetaPhlAn aliases)."""
+    from .gtdb_names import mr_genus_r232, mr_species_r232
+    if kind == "alpha":
+        return "alpha:" + name
+    return f"species:{mr_species_r232(name)}" if kind == "species" else f"genus:{mr_genus_r232(name)}"
+
+
 def display_latin(feature: str) -> str:
     """Latin name to show for a feature, preferring the MetaPhlAn 3 spelling."""
     kind, _, name = feature.partition(":")
@@ -160,6 +180,35 @@ def profile_features(profile: dict[str, float]) -> dict[str, float]:
     return features
 
 
+def gtdb_profile_features(species: dict[str, float], genus: dict[str, float]) -> dict[str, float]:
+    """Feature values from GTDB species and genus profiles (percent of root coverage, truncated).
+
+    Suffix variants (``Blautia_A`` / ``Blautia``) are summed under one suffix-free name; the genus
+    value comes from the filled genus profile (genus-level plus species-level coverage).
+    """
+    from .gtdb_names import strip_suffix
+    taxa: dict[str, float] = defaultdict(float)
+    positive = []
+    for key, value in species.items():
+        value = float(value or 0.0)
+        if value <= 0 or not math.isfinite(value):
+            continue
+        taxa["species:" + strip_suffix(key)] += value
+        positive.append(value)
+    for key, value in genus.items():
+        value = float(value or 0.0)
+        if value > 0 and math.isfinite(value):
+            taxa["genus:" + strip_suffix(key).split()[0]] += value
+    features = {name: math.log10(value + PSEUDOCOUNT) for name, value in taxa.items()}
+    total = sum(positive)
+    if total > 0:
+        p = np.asarray(positive) / total
+        features["alpha:shannon"] = float(-(p * np.log(p)).sum())
+        features["alpha:richness"] = float(len(positive))
+        features["alpha:inverse_simpson"] = float(1.0 / (p ** 2).sum())
+    return features
+
+
 def absent_value(feature: str) -> float:
     return math.log10(PSEUDOCOUNT) if not feature.startswith("alpha:") else 0.0
 
@@ -168,11 +217,11 @@ def load_weights(path: Path = WEIGHTS_PATH) -> dict:
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
-def _terms(disease: dict) -> dict[str, dict]:
+def _terms(disease: dict, feature_fn=feature_id) -> dict[str, dict]:
     """Collapse MR traits onto features; traits naming the same feature add up."""
     terms: dict[str, dict] = {}
     for trait in disease.get("traits", []):
-        fid = feature_id(trait["kind"], trait["name"])
+        fid = feature_fn(trait["kind"], trait["name"])
         weight = float(trait["beta"]) * float(trait["neg_lg_p"])
         row = terms.setdefault(fid, {"feature": fid, "weight": 0.0, "traits": []})
         row["weight"] += weight
@@ -206,17 +255,27 @@ def _auc(negative: np.ndarray, positive: np.ndarray) -> float | None:
     return float((r_pos - len(positive) * (len(positive) + 1) / 2) / (len(negative) * len(positive)))
 
 
-def train(cohort, weights: dict) -> dict:
-    """Standardise MR features on cMD healthy adults and store score distributions.
+def train(cohort, weights: dict, *, feature_fn=feature_id, profiles=None, patient_groups=None,
+          patient_labels=None, min_patient_studies: int = 1) -> dict:
+    """Standardise MR features on healthy adults and store score distributions.
 
-    ``cohort`` is a ``cohort_models.Cohort`` (subjects x MetaPhlAn species, percent).
+    ``cohort`` is a ``cohort_models.Cohort`` (subjects x MetaPhlAn species, percent).  The GTDB
+    builder passes precomputed ``profiles`` (feature dicts, one per ``cohort.labels`` row), its
+    ``feature_fn``, its own patient groups/labels and requires patients from >=2 studies.
     """
     healthy = np.array([row["group"] == "healthy" for row in cohort.labels])
     if healthy.sum() < 50:
         raise ValueError("too few healthy subjects for the disease-risk reference")
     diseases = [d for d in weights.get("diseases", [])]
-    wanted = sorted({fid for d in diseases for fid in _terms(d)})
-    profiles = [profile_features(dict(zip(cohort.species, row))) for row in cohort.values]
+    wanted = sorted({fid for d in diseases for fid in _terms(d, feature_fn)})
+    if profiles is None:
+        profiles = [profile_features(dict(zip(cohort.species, row))) for row in cohort.values]
+    if patient_groups is None:
+        patient_groups = CMD_COHORTS
+    if patient_labels is None:
+        from .cohort_models import DISEASES
+        patient_labels = DISEASES
+    studies = np.array([str(row.get("study_id", "")) for row in cohort.labels])
     matrix = np.array([[p.get(f, absent_value(f)) for f in wanted] for p in profiles], dtype=float)
     detected = np.array([[f.startswith("alpha:") or f in p for f in wanted] for p in profiles], dtype=bool)
     prevalence = detected[healthy].mean(axis=0)
@@ -233,7 +292,7 @@ def train(cohort, weights: dict) -> dict:
     rng = np.random.default_rng(RANDOM_STATE)
     models, skipped = [], []
     for disease in diseases:
-        terms = _terms(disease)
+        terms = _terms(disease, feature_fn)
         used = [t for f, t in terms.items() if f in features]
         total_weight = sum(abs(t["weight"]) for t in terms.values())
         used_weight = sum(abs(t["weight"]) for t in used)
@@ -245,9 +304,9 @@ def train(cohort, weights: dict) -> dict:
         scores = z[:, idx] @ w
         h_scores = scores[healthy]
         patient = None
-        for group in CMD_COHORTS.get(disease["id"], ()):
+        for group in patient_groups.get(disease["id"], ()):
             mask = groups == group
-            if mask.sum() >= MIN_PATIENTS:
+            if mask.sum() >= MIN_PATIENTS and len(set(studies[mask])) >= min_patient_studies:
                 patient = (group, scores[mask])
                 break
         pool = np.concatenate([h_scores, patient[1]]) if patient else h_scores
@@ -271,10 +330,11 @@ def train(cohort, weights: dict) -> dict:
         }
         if patient:
             group, p_scores = patient
-            from .cohort_models import DISEASES
-            model["patients"] = {"cohort": group, "label": DISEASES.get(group, group), "n": int(len(p_scores)),
+            model["patients"] = {"cohort": group, "label": patient_labels.get(group, group), "n": int(len(p_scores)),
                                  "quantiles": _quantiles(p_scores), "density": _kde(p_scores, grid, rng),
                                  "auc": _auc(h_scores, p_scores)}
+            if min_patient_studies > 1:
+                model["patients"]["n_studies"] = int(len(set(studies[groups == group])))
         models.append(model)
     return {
         "version": VERSION,
@@ -342,6 +402,10 @@ def score_profile(model: dict, profile: dict[str, float]) -> list[dict]:
     return [score_disease(model, spec, values) for spec in model.get("diseases", [])]
 
 
+def score_features(model: dict, values: dict[str, float]) -> list[dict]:
+    return [score_disease(model, spec, values) for spec in model.get("diseases", [])]
+
+
 _CACHE: dict = {}
 _LOCK = RLock()
 REASONS = {
@@ -365,27 +429,134 @@ def bundle_dir() -> Path:
     return prepared_dir("disease_risk") or runtime_path("WGS_CMD_DISEASE_RISK_DIR", "reference", "cmd", VERSION)
 
 
-def load_bundle(base: Path) -> tuple[dict, dict, dict]:
+def mrepo_bundle_dir() -> Path | None:
+    """WGS_MREPO_DISEASE_RISK_DIR (GTDB R232 bundle), or None when not configured."""
+    import os
+    from wgs_fmt_platform.paths import runtime_path
+    if not os.environ.get("WGS_MREPO_DISEASE_RISK_DIR", "").strip():
+        return None
+    return runtime_path("WGS_MREPO_DISEASE_RISK_DIR", "reference", "microbiomerepo", GTDB_VERSION)
+
+
+def load_bundle(base: Path, version: str = VERSION) -> tuple[dict, dict, dict]:
     from .population_reference import digest
     raw = {name: (base / name).read_bytes() for name in ("manifest.json", "models.json")}
     hashes = {name: digest(value) for name, value in raw.items()}
-    key = tuple(sorted(hashes.items()))
+    key = (version, *sorted(hashes.items()))
     with _LOCK:
         if key not in _CACHE:
             manifest = json.loads(raw["manifest.json"])
             model = json.loads(raw["models.json"])
-            if (not isinstance(manifest, dict) or manifest.get("schema_version") != VERSION
+            if (not isinstance(manifest, dict) or manifest.get("schema_version") != version
                     or manifest.get("files", {}).get("models.json") != hashes["models.json"]
-                    or not isinstance(model, dict) or model.get("version") != VERSION):
+                    or not isinstance(model, dict) or model.get("version") != version):
                 raise ValueError("invalid_bundle")
-            _CACHE.clear()
+            if len(_CACHE) >= 2:
+                _CACHE.clear()
             _CACHE[key] = (manifest, model)
         manifest, model = _CACHE[key]
     return copy.deepcopy(manifest), model, hashes
 
 
+def weight_shares(items: list[dict]) -> dict:
+    shares = {item["id"]: item["coverage"]["weight_share"] for item in items if isinstance(item.get("coverage"), dict)}
+    values = list(shares.values())
+    return {"by_item": shares, "mean": round(float(np.mean(values)), 4) if values else None,
+            "min": round(float(min(values)), 4) if values else None}
+
+
+def _analyze_gtdb(sample_id: str, metadata: dict):
+    """(result, None) from the GTDB bundle and SingleM target, or (None, reason) to fall back to cMD."""
+    from . import mrepo
+    from .population_reference import token, valid_sample_id
+    base = mrepo_bundle_dir()
+    if base is None:
+        return None, "not_configured"
+    if not valid_sample_id(sample_id):
+        return None, "invalid_target"
+    try:
+        manifest, model, hashes = load_bundle(base, GTDB_VERSION)
+    except OSError:
+        return None, "bundle_missing"
+    except (ValueError, TypeError, KeyError, UnicodeError):
+        return None, "invalid_bundle"
+    try:
+        species, genus, merged, profile_sha = mrepo.load_target(sample_id, metadata, model.get("truncation") or {})
+    except FileNotFoundError:
+        return None, "target_missing"
+    except PermissionError:
+        return None, "target_unreadable"
+    except mrepo.IncompatibleTarget:
+        return None, "incompatible_pipeline"
+    except (OSError, ValueError, TypeError, KeyError, UnicodeError):
+        return None, "invalid_target"
+    if token(merged.get("qc_status")) in {"failed", "fail", "不通过", "未通过"}:
+        return None, "target_qc_failed"
+    try:
+        diseases = score_features(model, gtdb_profile_features(species, genus))
+    except (KeyError, TypeError, ValueError, IndexError, ZeroDivisionError):
+        return None, "invalid_bundle"
+    for item in diseases:
+        item["provider"] = "microbiomerepo"
+    audit = {"status": "available", "generated_by": GTDB_VERSION, "provider": "microbiomerepo",
+             "taxonomy": GTDB_TAXONOMY, "file_sha256": hashes, "target_profile_sha256": profile_sha,
+             "n_healthy": manifest.get("n_healthy"), "cohort_version": manifest.get("cohort_version"),
+             "country": manifest.get("country"), "weights_sha256": manifest.get("weights_sha256"),
+             "z_clip": model.get("z_clip"), "truncation": model.get("truncation"),
+             "coverage_weight_share": weight_shares(diseases), "formula": "score = Σ β × (−lgP) × z"}
+    _attach_cmd_patients(sample_id, metadata, diseases, audit)
+    return {"audit": audit, "diseases": diseases}, None
+
+
+def _attach_cmd_patients(sample_id: str, metadata: dict, diseases: list[dict], audit: dict) -> None:
+    """For diseases without a MicrobiomeRepo patient cohort, add the cMD patient comparison separately.
+
+    The cMD score is computed on the cMD bundle from the MetaPhlAn 3 target and compared only with
+    cMD distributions; it is stored under ``patients_cmd`` and never drawn on the GTDB scale.
+    """
+    missing = [item for item in diseases if not item.get("patients")]
+    if not missing:
+        return
+    cmd_result = _analyze_cmd(sample_id, metadata)
+    if cmd_result["audit"].get("status") != "available":
+        audit["cmd_patient_fallback"] = {"status": "unavailable", "reason": cmd_result["audit"].get("reason")}
+        return
+    by_id = {item["id"]: item for item in cmd_result.get("diseases", [])}
+    used = []
+    for item in missing:
+        cmd_item = by_id.get(item["id"])
+        if cmd_item and cmd_item.get("patients"):
+            patients = cmd_item["patients"]
+            item["patients_cmd"] = {"provider": "cmd", "taxonomy": CMD_TAXONOMY, "cohort": patients["cohort"],
+                                    "label": patients["label"], "n": patients["n"], "score": cmd_item["score"],
+                                    "percentile": patients["percentile"],
+                                    "percentile_healthy": cmd_item["percentile_healthy"], "auc": patients.get("auc")}
+            used.append(item["id"])
+    audit["cmd_patient_fallback"] = {"status": "available", "diseases": used,
+                                     "cohort_version": cmd_result["audit"].get("cohort_version")}
+
+
 def analyze(sample_id: str, metadata: dict | None = None) -> dict:
-    """Score every disease for one sample; ``audit.status`` says whether it worked."""
+    """Score every disease for one sample; ``audit.status`` says whether it worked.
+
+    GTDB R232 (MicrobiomeRepo + SingleM) when configured and ready, else the cMD bundle.
+    """
+    metadata = dict(metadata or {})
+    result, reason = _analyze_gtdb(sample_id, metadata)
+    if result is not None:
+        return result
+    result = _analyze_cmd(sample_id, metadata)
+    audit = result["audit"]
+    audit.update(provider="cmd", taxonomy=CMD_TAXONOMY)
+    if reason != "not_configured":
+        audit["mrepo_fallback_reason"] = reason
+    if result.get("diseases"):
+        audit["coverage_weight_share"] = weight_shares(result["diseases"])
+    return result
+
+
+def _analyze_cmd(sample_id: str, metadata: dict | None = None) -> dict:
+    """The cMD bundle on the MetaPhlAn 3 target (unchanged contract)."""
     from . import cohort_insights
     from .population_reference import token, valid_sample_id
 
