@@ -252,6 +252,24 @@ def test_sample_lock_blocks_upload_and_report_generation(runtime):
     assert (runtime / "uploads/p2/p2_R1.fastq.gz").exists()
 
 
+def test_upload_records_the_selected_country_for_healthy_matching(runtime, monkeypatch):
+    worker = write(runtime, "worker.sh", "exit 0\n")
+    monkeypatch.setenv("WGS_BIOINFORMATICS_WORKER", str(worker))
+    fastq = ("reads.fastq", b"@test\nACGT\n+\nIIII\n", "application/octet-stream")
+    with TestClient(main.app) as client:
+        for sid, fields in (("c1", {"country": " chn "}), ("c2", {})):
+            response = client.post("/api/samples/upload", data={"sample_id": sid, "layout": "single", **fields},
+                                   files={"read1": fastq})
+            assert response.status_code == 202, response.text
+        response = client.post("/api/samples/upload", data={"sample_id": "c3", "layout": "single", "country": "China"},
+                               files={"read1": fastq})
+        assert response.status_code == 422 and "ISO 3166-1" in response.json()["detail"]
+    groups = runtime / "upload-jobs/groups"
+    assert json.loads((groups / "c1.json").read_text())["country"] == "CHN"
+    assert "country" not in json.loads((groups / "c2.json").read_text())
+    assert not (groups / "c3.json").exists() and not (runtime / "uploads/c3").exists()
+
+
 def test_changed_storage_configuration_blocks_delete_before_touching_files(runtime):
     create_sample(runtime)
     job = runtime / "upload-jobs/jobs/p2.json"

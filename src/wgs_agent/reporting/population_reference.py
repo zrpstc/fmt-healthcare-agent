@@ -36,7 +36,7 @@ REASONS = {
     "missing_matching_metadata": "缺少所配置的人口学匹配信息",
     "insufficient_subjects": "筛选及排除同一个体后，参考人数低于配置门槛（至少30人）",
     "target_qc_failed": "待测样本质控未通过，暂停健康人群比较",
-    "unsupported_provider": "不支持的参考来源；仅支持 curatedMetagenomicData（cmd）",
+    "unsupported_provider": "不支持的参考来源；仅支持 curatedMetagenomicData（cmd）与 MicrobiomeRepo（microbiomerepo）",
 }
 
 
@@ -56,6 +56,12 @@ class ProviderSpec:
     profiles_dir: Callable[[], Path]
     minimum_subjects: int = 30
     limitations: tuple[str, ...] = ()
+    short_label: str = "cMD"
+    # Parses the provider's independent target profile (raw bytes, reference manifest) into
+    # (species -> %, pipeline header); the default is the MetaPhlAn reader.
+    target_reader: Callable[[bytes, dict], tuple[dict[str, float], dict]] | None = None
+    # Provider QC on an already validated target: returns {"reason": ..., **audit details} to stop.
+    target_check: Callable[[bytes, dict], dict | None] | None = None
 
     def __post_init__(self):
         if type(self.minimum_subjects) is not int or self.minimum_subjects < 30:
@@ -134,8 +140,9 @@ def comparison(value, values, *, seed=BOOTSTRAP_SEED, iterations=BOOTSTRAP_ITERA
     if len(ordered) < 30 or not np.isfinite(ordered).all() or not math.isfinite(value):
         raise ValueError("invalid comparison distribution")
     rng = np.random.default_rng(seed)
-    summary = distribution(ordered.tolist())
-    summary.pop("_distribution")
+    # Same linear quantiles as distribution(), taken on the already sorted array.
+    summary = {"p5": quantile(ordered, .05), "p95": quantile(ordered, .95),
+               "reference_median": quantile(ordered, .5), "n_reference": len(ordered)}
     for p, key in ((.05, "p5_ci95"), (.95, "p95_ci95")):
         draws = _bootstrap_quantile(ordered, p, rng, iterations)
         summary[key] = quantile(draws, [.025, .975]).tolist()
@@ -361,6 +368,14 @@ def _runs(value):
     return set(re.findall(r"(?:ERR|SRR|DRR)\d+", str(value or "")))
 
 
+_BIOSAMPLE = re.compile(r"\b(?:SAM[NED]\w+|ERS\d+|SRS\d+|DRS\d+)")
+
+
+def _biosamples(*values):
+    """BioSample / SRA sample accessions found in any of the values."""
+    return set().union(*(_BIOSAMPLE.findall(str(value or "")) for value in values))
+
+
 def outlier_baseline(values, target):
     """A descriptive count baseline, never a corrected hypothesis-test p-value."""
     target = np.asarray(target)
@@ -386,7 +401,8 @@ def compare(sample_id, metadata, *, spec, loader, ordination, reasons=REASONS):
     audit = {"provider": spec.provider, "status": "unavailable", "configured": True,
              "generated_by": spec.version, "file": str(spec.reference_dir()),
              "reference_population": spec.population, "normalization": spec.normalization,
-             "scope": spec.scope, "pipeline": dict(spec.pipeline)}
+             "scope": spec.scope, "pipeline": dict(spec.pipeline),
+             "short_label": spec.short_label, "method": spec.method}
     result = {"audit": audit, "species": [], "diversity": []}
 
     def fail(reason):
@@ -415,7 +431,7 @@ def compare(sample_id, metadata, *, spec, loader, ordination, reasons=REASONS):
         provenance = json.loads((folder / "provenance.json").read_bytes())
         if not isinstance(provenance, dict):
             return fail("invalid_target")
-        target, header = read_target(raw)
+        target, header = spec.target_reader(raw, manifest) if spec.target_reader else read_target(raw)
         if (provenance.get("sample_id") != sample_id or provenance.get("profile_sha256") != digest(raw)
                 or provenance.get("normalization") != spec.normalization):
             return fail("invalid_target")
@@ -426,10 +442,17 @@ def compare(sample_id, metadata, *, spec, loader, ordination, reasons=REASONS):
         prepared = provenance.get("comparison_metadata", {})
         if not isinstance(prepared, dict):
             return fail("invalid_target")
-        fields = ("subject_id", "study_id", "source_runs", "run_ids", "NCBI_accession", "age", "sex", "country", "qc_status", "number_reads", "number_bases")
+        fields = ("subject_id", "study_id", "source_runs", "run_ids", "NCBI_accession", "sample_accession",
+                  "biosample_accession", "source_samples", "age", "sex", "country", "qc_status", "number_reads",
+                  "number_bases")
         metadata = {**{k: prepared[k] for k in fields if k in prepared}, **metadata}
         if token(metadata.get("qc_status")) in {"failed", "fail", "不通过", "未通过"}:
             return fail("target_qc_failed")
+        if spec.target_check:
+            problem = spec.target_check(raw, manifest)
+            if problem:
+                audit.update({key: value for key, value in problem.items() if key != "reason"})
+                return fail(problem["reason"])
         target, raw_total = normalize(target)
         audit.update(target_profile=str(folder / "profile.tsv"), target_profile_sha256=digest(raw),
                      target_raw_species_sum=raw_total, target_provenance=provenance)
@@ -443,12 +466,17 @@ def compare(sample_id, metadata, *, spec, loader, ordination, reasons=REASONS):
     if any(not v for v in target_stratum):
         return fail("missing_matching_metadata")
     target_runs = set().union(*(_runs(metadata.get(k)) for k in ("source_runs", "run_ids", "NCBI_accession")), _runs(provenance.get("source_runs")))
+    target_samples = _biosamples(sample_id, *(metadata.get(k) for k in ("sample_accession", "biosample_accession",
+                                                                         "NCBI_accession", "source_samples")),
+                                 *(provenance.get(k) for k in ("sample_accession", "biosample_accession", "source_samples")))
     exclusions = {"self": 0, "matching": 0}
     selected, selected_labels = [], []
     for label in labels:
         same_person = (present(metadata.get("subject_id")) and str(metadata["subject_id"]).strip() == str(label["subject_id"]).strip()
                        and (not present(metadata.get("study_id")) or str(metadata["study_id"]).strip() == str(label["study_id"]).strip()))
-        if label["sample_id"] == sample_id or str(label.get("original_sample_id", "")) == sample_id or same_person or target_runs & _runs(label["source_runs"]):
+        if (label["sample_id"] == sample_id or str(label.get("original_sample_id", "")) == sample_id or same_person
+                or target_runs & _runs(label["source_runs"])
+                or target_samples & _biosamples(label.get("source_samples"), label.get("original_sample_id"))):
             exclusions["self"] += 1
         elif stratum(label, matching, boundaries) != target_stratum:
             exclusions["matching"] += 1
@@ -476,7 +504,10 @@ def compare(sample_id, metadata, *, spec, loader, ordination, reasons=REASONS):
             "taxonomy_lineage": lineages.get(key, "")})
     result["species"].sort(key=lambda row: (-row["abundance"], row["species"]))
     observed = diversity_metrics([{"abundance": v} for v in target.values()], complete=True)
-    population_metrics = [diversity_metrics([{"abundance": v} for v in row], complete=True) for row in values]
+    # diversity_metrics discards zeros itself; passing only positives keeps results identical
+    # and avoids building one dict per absent species for wide (e.g. GTDB) matrices.
+    population_metrics = [diversity_metrics([{"abundance": v} for v in row[row > 0].tolist()], complete=True)
+                          for row in values]
     for key, title in METRICS:
         reference_values = [row[key] for row in population_metrics if row.get(key) is not None]
         if observed.get(key) is not None and len(reference_values) >= minimum:
@@ -511,8 +542,8 @@ def compare(sample_id, metadata, *, spec, loader, ordination, reasons=REASONS):
     result["ordination"] = ordination(target, matrix, selected, reference_version=version, stratify_by=matching)
     limitations = list(spec.limitations)
     if not matching:
-        limitations.append("使用cMD总体，未按年龄、性别或地区匹配。")
-    if not present(metadata.get("subject_id")) and not target_runs:
+        limitations.append(f"使用{spec.short_label}总体，未按年龄、性别或地区匹配。")
+    if not present(metadata.get("subject_id")) and not target_runs and not target_samples:
         limitations.append("仅能排除同名样本；未提供个体或run标识，不能核验其他编号是否属于同一个体。")
     if "number_reads" not in depth["reference"] or depth["target"].get("number_reads") is None:
         limitations.append("参考或待测缺少可比reads数，无法核验测序深度对丰富度的影响。")

@@ -113,12 +113,53 @@ class Context:
         return rows if isinstance(rows, list) else []
 
     def healthy_by_key(self) -> dict[str, dict]:
+        named = [(row, str(row.get("species") or row.get("name") or row.get("label") or "")) for row in self.healthy_rows]
+        named = [(row, name) for row, name in named if name]
         result = {}
-        for row in self.healthy_rows:
-            name = row.get("species") or row.get("name") or row.get("label")
-            if name:
-                result[canonical(str(name))] = row
+        if self.reference_provider != "microbiomerepo":
+            for row, name in named:
+                result[canonical(name)] = row
+            return result
+        # GTDB R232 rows are also reachable by the MetaPhlAn spelling used elsewhere in the report
+        # ("blautia a wexlerae" -> "blautia wexlerae"; "roseburia rectalis" -> "eubacterium rectale").
+        # A detected exact row locks its key; an undetected (0 %) exact row must not block a
+        # detected GTDB branch of the same MetaPhlAn species, so it only fills keys left over.
+        # Where GTDB splits a species, the most abundant branch is used.
+        from wgs_agent.reporting.gtdb_names import mpa_name, strip_suffix
+        named.sort(key=lambda item: -(finite(item[0].get("abundance")) or 0.0))
+        for row, name in named:
+            if (finite(row.get("abundance")) or 0.0) > 0:
+                result.setdefault(canonical(name), row)
+        for row, name in named:
+            if (finite(row.get("abundance")) or 0.0) > 0:
+                for alias in (strip_suffix(name), mpa_name(name)):
+                    result.setdefault(canonical(alias), row)
+        for row, name in named:
+            for alias in (name, strip_suffix(name), mpa_name(name)):
+                result.setdefault(canonical(alias), row)
         return result
+
+    @property
+    def reference_provider(self) -> str:
+        audit = self.healthy_comparison.get("audit")
+        return str(audit.get("provider") or "cmd") if isinstance(audit, dict) else "cmd"
+
+    @property
+    def reference_matching(self) -> str:
+        """Parenthetical on how the healthy reference was matched to this sample."""
+        audit = self.healthy_comparison.get("audit")
+        audit = audit if isinstance(audit, dict) else {}
+        stratum = audit.get("matched_stratum")
+        if isinstance(stratum, dict) and stratum:
+            from wgs_agent.reporting.mrepo import COUNTRY_NAMES, STRATUM_TITLES
+            names = "、".join(COUNTRY_NAMES.get(v, v) if k == "country" else f"{STRATUM_TITLES.get(k, k)}{v}"
+                             for k, v in stratum.items())
+            unmatched = [title for field, title in (("age_band", "年龄"), ("sex", "性别"), ("country", "地区"))
+                         if field not in stratum]
+            return f"（限{names}人群" + (f"，未按{'、'.join(unmatched)}匹配" if unmatched else "") + "）"
+        if isinstance(audit.get("stratum_fallback"), dict):
+            return "（本样本未提供国家/地区或同地区对照人数不足，使用全体健康成人；未按年龄、性别、地区匹配）"
+        return "（未按年龄、性别、地区匹配）"
 
     @property
     def reference_n(self) -> int | None:

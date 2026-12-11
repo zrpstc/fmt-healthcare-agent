@@ -62,18 +62,30 @@ HUMANN_NUC_DB="$DB_ROOT/humann3/chocophlan"
 HUMANN_PROT_DB="$DB_ROOT/humann3/uniref"
 
 prepare_healthy_comparison() {
-    [[ "${WGS_HEALTHY_REFERENCE_PROVIDER:-cmd}" == "cmd" ]] || return 0
+    local provider="${WGS_HEALTHY_REFERENCE_PROVIDER:-cmd}"
+    [[ "$provider" == "cmd" || "$provider" == "microbiomerepo" ]] || return 0
     local app_python="$WGS_ENV_ROOT/bin/python"
     if [[ ! -x "$app_python" ]]; then
         printf 'HEALTHY_REFERENCE unavailable: application Python missing\n' >&2
         return 0
     fi
+    # The MetaPhlAn3/v30 profile also feeds cohort models and MR scores, so it runs for both providers.
     if ! ENV_ROOT="$ENV_ROOT" DB_ROOT="$DB_ROOT" \
         PYTHONPATH="$APP_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" \
         "$app_python" -m wgs_agent.pipeline.cmd_workflow \
         --sample-id "$SAMPLE_ID" --output-root "$OUTPUT_ROOT" \
         --group-json "$GROUP_JSON" --threads "${WGS_CMD_THREADS:-$METAPHLAN_THREADS}"; then
         printf 'HEALTHY_REFERENCE failed; see independent workflow state\n' >&2
+    fi
+    [[ "$provider" == "microbiomerepo" ]] || return 0
+    # Paired runs are profiled from their dehosted KneadData mates (R1/R2), not the merged FASTQ.
+    if ! ENV_ROOT="$ENV_ROOT" DB_ROOT="$DB_ROOT" \
+        PYTHONPATH="$APP_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" \
+        "$app_python" -m wgs_agent.pipeline.singlem_workflow \
+        --sample-id "$SAMPLE_ID" --output-root "$OUTPUT_ROOT" \
+        --group-json "$GROUP_JSON" --knead-dir "${KNEAD_DIR:-$OUTPUT_ROOT/work/$SAMPLE_ID/knead}" \
+        --threads "${WGS_SINGLEM_THREADS:-$METAPHLAN_THREADS}"; then
+        printf 'HEALTHY_REFERENCE (MicrobiomeRepo) failed; see independent workflow state\n' >&2
     fi
 }
 

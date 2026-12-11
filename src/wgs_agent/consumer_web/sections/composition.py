@@ -26,12 +26,24 @@ def _species_text(ctx: Context, name: str) -> str | None:
 
 def _comparison_rows(ctx: Context) -> list[dict]:
     main = {canonical(row["name"]): row for row in ctx.species_rows}
+    gtdb = ctx.reference_provider == "microbiomerepo"
+    healthy = ctx.healthy_rows
+    if gtdb:
+        # GTDB R232 names reach the MetaPhlAn main profile through the shared mapping; one
+        # (the most abundant) GTDB branch per main species.
+        from wgs_agent.reporting.gtdb_names import mpa_name
+        by_mpa = {canonical(mpa_name(row["name"])): key for key, row in main.items()}
+        healthy = sorted(healthy, key=lambda row: -float(row.get("abundance") or 0))
+    used = set()
     rows = []
-    for row in ctx.healthy_rows:
+    for row in healthy:
         name = str(row.get("species") or row.get("name") or "")
         canonical_name = canonical(name)
-        if canonical_name not in main:
+        if gtdb and canonical_name not in main:
+            canonical_name = by_mpa.get(canonical(mpa_name(name)), canonical_name)
+        if canonical_name not in main or (gtdb and canonical_name in used):
             continue
+        used.add(canonical_name)
         percentile = row.get("percentile")
         if percentile is None or str(row.get("status")) not in {"high", "low", "normal", "borderline"}:
             continue
@@ -182,8 +194,8 @@ def build(ctx: Context) -> dict[str, Any]:
         blocks = [
             {
                 "type": "paragraph",
-                "text": (f"对照人群：{count(ctx.reference_n)}名来自公开研究的健康成人（未按年龄、性别、地区匹配）。"
-                         if ctx.reference_n else "对照人群：来自公开研究的健康成人（未按年龄、性别、地区匹配）。"),
+                "text": (f"对照人群：{count(ctx.reference_n)}名来自公开研究的健康成人{ctx.reference_matching}。"
+                         if ctx.reference_n else f"对照人群：来自公开研究的健康成人{ctx.reference_matching}。"),
             },
             {"type": "tier_scales", "rows": rows},
             {"type": "paragraph", "text": difference},

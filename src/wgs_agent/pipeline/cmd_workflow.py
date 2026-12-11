@@ -25,6 +25,7 @@ VERSION = "cmd-workflow-v1"
 
 
 IDENTITY_FIELDS = ("subject_id", "study_id", "source_runs", "run_ids", "NCBI_accession",
+                   "sample_accession", "biosample_accession", "source_samples",
                    "age", "sex", "country", "qc_status", "number_reads", "number_bases")
 
 def _digest_file(path: Path) -> str:
@@ -117,8 +118,15 @@ def _fastq_depth(path):
     return {"number_reads": reads, "number_bases": bases, "depth_source": "dehosted_fastq_record_count"}
 
 
+def compares_healthy_reference() -> bool:
+    """Only the cMD provider compares here; otherwise the profile only feeds cohort models and MR."""
+    return os.environ.get("WGS_HEALTHY_REFERENCE_PROVIDER", "").strip().lower() in {"", "cmd"}
+
+
 def enabled():
-    return (os.environ.get("WGS_HEALTHY_REFERENCE_PROVIDER", "").strip().lower() in {"", "cmd"}
+    # The MetaPhlAn3/v30 profile also feeds the cMD cohort models, disease-risk and diet
+    # scores, so it is still prepared when MicrobiomeRepo is the healthy-comparison provider.
+    return (os.environ.get("WGS_HEALTHY_REFERENCE_PROVIDER", "").strip().lower() in {"", "cmd", "microbiomerepo"}
             and os.environ.get("WGS_CMD_AUTO_PROFILE", "true").strip().lower()
             not in {"0", "false", "no", "off"})
 
@@ -201,7 +209,9 @@ def _ensure_locked(sample_id, output_root, group_json, metadata, threads):
         values = _metadata(sample_id, group_json, metadata)
         if str(values.get("qc_status", "")).lower() in {"failed", "fail", "不通过", "未通过"}:
             return save(state="failed", reason="target_qc_failed")
-        cmd.load_bundle(cmd.reference_dir())
+        compare_here = compares_healthy_reference()
+        if compare_here:
+            cmd.load_bundle(cmd.reference_dir())
         root = Path(output_root) if output_root is not None else bioinformatics_root()
         reads = (root/"clean_merged"/f"{sample_id}.dehosted.fastq.gz").resolve(strict=True)
         before = reads.stat()
@@ -253,6 +263,16 @@ def _ensure_locked(sample_id, output_root, group_json, metadata, threads):
                 _publish(candidate, folder)
         else:
             _json_write(folder/"provenance.json", {**old, **updates})
+        if not compare_here:
+            # MicrobiomeRepo compares the healthy population; this MetaPhlAn3/v30 profile is
+            # validated and published for the cMD cohort models and the cMD MR fallback only.
+            raw = (folder/"profile.tsv").read_bytes()
+            _, header = cmd.read_target(raw)
+            if header.get("database_version") != cmd.PIPELINE["database_version"]:
+                raise ValueError("incompatible target database")
+            (folder/"comparison.json").unlink(missing_ok=True)
+            return save(state="available", ready=True, reason=None, n_subjects=None, reused=reused,
+                        reference_version=None, healthy_comparison="skipped_provider_not_cmd")
         comparison = cmd.compare(sample_id, values)
         _json_write(folder/"comparison.json", comparison)
         audit = comparison["audit"]

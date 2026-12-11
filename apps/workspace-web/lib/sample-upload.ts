@@ -8,6 +8,8 @@ export interface UploadProgress {
 export interface SampleUpload {
   sampleId: string;
   layout: "single" | "paired";
+  /** ISO 3166-1 alpha-3 code for country-matched healthy controls; empty when unknown. */
+  country?: string;
   read1: File;
   read2?: File | null;
   onProgress?: (progress: UploadProgress) => void;
@@ -18,6 +20,7 @@ export function uploadSampleFiles(value: SampleUpload): Promise<{ sample_id: str
     const form = new FormData();
     form.set("sample_id", value.sampleId);
     form.set("layout", value.layout);
+    if (value.country) form.set("country", value.country);
     form.set("read1", value.read1);
     if (value.layout === "paired" && value.read2) form.set("read2", value.read2);
     const xhr = new XMLHttpRequest();

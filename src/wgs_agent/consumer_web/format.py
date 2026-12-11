@@ -194,6 +194,10 @@ TECHNICAL_PATTERNS = (
     r"MetaPhlAn",
     r"HUMAnN",
     r"cMD",
+    r"SingleM",
+    r"GTDB",
+    r"MicrobiomeRepo",
+    r"Sandpiper",
     r"VFDB",
     r"ResFinder",
     r"RPKM",
@@ -222,10 +226,11 @@ def business_number_violations(text: str) -> list[str]:
 
     Thousand-separated integer counts (e.g. ``3,537``) are explicitly requested
     by the product specification and therefore exempt from the significant-digit
-    ceiling.  Percentages and measured values are not exempt.
+    ceiling.  Percentages and measured values are not exempt.  Digits inside an
+    italic Latin name (``*UBA11524 sp000437595*``) belong to the name.
     """
     violations: list[str] = []
-    for token in re.findall(r"\d[\d,]*(?:\.\d+)?", text):
+    for token in re.findall(r"\d[\d,]*(?:\.\d+)?", re.sub(r"\*[^*]+\*", "", text)):
         if "," in token:
             continue
         digits = token.replace(".", "").lstrip("0")

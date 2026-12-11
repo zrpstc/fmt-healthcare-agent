@@ -885,6 +885,7 @@ def delete_sample(sample_id: str, payload: SampleDeletePayload, authorization: s
 def upload_sample(
     sample_id: str = Form(...),
     layout: str = Form(default="paired"),
+    country: str = Form(default=""),
     read1: UploadFile = File(...),
     read2: UploadFile | None = File(default=None),
 ) -> dict[str, Any]:
@@ -897,6 +898,7 @@ def upload_sample(
             read1_name=read1.filename or "",
             read2=read2.file if read2 is not None else None,
             read2_name=read2.filename if read2 is not None else None,
+            country=country,
         )
     except RuntimeError as exc:
         raise HTTPException(409, str(exc)) from exc

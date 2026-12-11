@@ -23,6 +23,7 @@ from .sample_registry import is_deleted, require_active, sample_lock
 
 
 _SAMPLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$")
+_COUNTRY_RE = re.compile(r"^[A-Z]{3}$")
 _FASTQ_SUFFIXES = (".fastq.gz", ".fq.gz", ".fastq", ".fq")
 
 
@@ -57,6 +58,14 @@ def validate_sample_id(sample_id: str) -> str:
     if not _SAMPLE_RE.fullmatch(value):
         raise ValueError("样本 ID 仅允许字母、数字、点、下划线和短横线，长度不超过 80。")
     return value
+
+
+def normalize_country(value: str | None) -> str:
+    """ISO 3166-1 alpha-3 code (upper case) of the host's country, or "" when unknown."""
+    text = str(value or "").strip().upper()
+    if text and not _COUNTRY_RE.fullmatch(text):
+        raise ValueError("国家/地区须为 ISO 3166-1 三位字母代码（如 CHN），未知时留空。")
+    return text
 
 
 def _suffix(filename: str) -> str:
@@ -138,12 +147,15 @@ def submit_uploaded_sample(
     read2_name: str | None = None,
     *,
     settings: UploadWorkflowSettings | None = None,
+    country: str | None = None,
 ) -> dict[str, Any]:
     settings = settings or UploadWorkflowSettings.from_env()
     sample_id = validate_sample_id(sample_id)
+    country = normalize_country(country)
     with sample_lock(sample_id, workspace=settings.workspace):
         require_active(sample_id, workspace=settings.workspace)
-        return _submit_uploaded_sample(sample_id, layout, read1, read1_name, read2, read2_name, settings=settings)
+        return _submit_uploaded_sample(sample_id, layout, read1, read1_name, read2, read2_name, settings=settings,
+                                       country=country)
 
 
 def _submit_uploaded_sample(
@@ -155,10 +167,12 @@ def _submit_uploaded_sample(
     read2_name: str | None = None,
     *,
     settings: UploadWorkflowSettings | None = None,
+    country: str | None = None,
 ) -> dict[str, Any]:
     """Persist an upload and launch the existing resumable full pipeline."""
     settings = settings or UploadWorkflowSettings.from_env()
     sample_id = validate_sample_id(sample_id)
+    country = normalize_country(country)
     layout = str(layout).lower()
     if layout not in {"single", "paired"}:
         raise ValueError("测序布局必须为 single 或 paired。")
@@ -215,6 +229,9 @@ def _submit_uploaded_sample(
         "total_bytes": run["bytes"],
         "runs": [run],
     }
+    if country:
+        # Read by the healthy-reference workflows (IDENTITY_FIELDS) for country-stratified matching.
+        group["country"] = country
     group_path = settings.job_root / "groups" / f"{sample_id}.json"
     _atomic_json(group_path, group)
 
@@ -330,8 +347,12 @@ def get_workflow_status(
         except OSError:
             pass
     from .cmd_workflow import get_cmd_status
+    from .singlem_workflow import get_status as get_mrepo_status, provider as healthy_provider
 
-    healthy_reference = get_cmd_status(sample_id)
+    # The configured provider decides the source, so a disabled SingleM profile reports
+    # "disabled" instead of silently showing the cMD state.
+    healthy_reference = (get_mrepo_status(sample_id) if healthy_provider() == "microbiomerepo"
+                         else get_cmd_status(sample_id))
     artifacts["healthy_reference"] = healthy_reference["ready"]
     from .strain_virulence import load_chapter4_inputs
     chapter_four = {key: {"status": value.get("status", "not_run"),

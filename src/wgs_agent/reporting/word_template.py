@@ -864,7 +864,7 @@ def paragraph(document, block, chapter):
                     + " ".join(reference_labels.audit_summary(document.get("template_inputs", {}))))
         if s.startswith("参考人群"):
             return (f"参考人群：{reference_labels.title(document.get('template_inputs', {}))}；独立人数：{audit.get('n_subjects', '未建立')}；"
-                    f"匹配条件：{'、'.join(audit.get('stratify_by', [])) or '总体（未匹配人口学）'}；"
+                    f"匹配条件：{reference_labels.matching_text(audit)}；"
                     "本表按待测谱丰度展示前 8 项，完整物种清单见结构化报告。"
                     + ("" if audit.get("status") == "available" else str(audit.get("reason_cn", "对照不可用"))))
     if "【" not in s and not s.startswith(("意义解读：", "指标介绍与解读")):

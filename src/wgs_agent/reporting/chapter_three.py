@@ -181,9 +181,20 @@ def reference_for(document, row):
     if comparison.get("audit", {}).get("status") != "available":
         return None
     name = species_key(_name(row))
-    for r in comparison.get("species", []):
-        if species_key(r.get("species") or r.get("name") or r.get("label")) != name:
-            continue
+    rows = comparison.get("species", [])
+    candidates = [r for r in rows if species_key(r.get("species") or r.get("name") or r.get("label")) == name]
+    branches = []
+    if comparison.get("audit", {}).get("provider") == "microbiomerepo":
+        # GTDB R232 names reach the MetaPhlAn main profile through the shared mapping (an exact
+        # GTDB row is one of the candidates).  A species that GTDB splits into several branches is
+        # represented by its most abundant branch, labelled as such rather than equated with the
+        # merged MetaPhlAn species; an undetected exact branch never hides a detected one.
+        from .gtdb_names import mpa_name, strip_suffix
+        key = mpa_name(name)
+        candidates = sorted((r for r in rows if mpa_name(r.get("species") or r.get("name") or r.get("label")) == key),
+                            key=lambda r: -(finite(r.get("abundance")) or 0.0))
+        branches = sorted({strip_suffix(r.get("species") or r.get("name") or r.get("label")) for r in candidates})
+    for r in candidates:
         pct = finite(r.get("percentile"))
         observed = finite(r.get("value", r.get("abundance")))
         if pct is None and isinstance(r.get("_distribution"), list) and observed is not None:
@@ -191,8 +202,19 @@ def reference_for(document, row):
             if values and all(v is not None and v >= 0 for v in values):
                 pct = percentile(sorted(values), observed)
         if pct is not None and 0 <= pct <= 100 and observed is not None and observed >= 0:
-            return {"percentile": pct, "value": observed, "scope": "independent_profile", "n_reference": r.get("n_subjects", r.get("n_reference"))}
+            result = {"percentile": pct, "value": observed, "scope": "independent_profile", "n_reference": r.get("n_subjects", r.get("n_reference"))}
+            if branches:
+                result["gtdb_taxon"] = str(r.get("species") or r.get("name") or r.get("label"))
+                result["gtdb_branches"] = branches
+            return result
     return None
+
+
+def _gtdb_note(ref) -> str:
+    if not ref or not ref.get("gtdb_taxon"):
+        return ""
+    taxon = " ".join(p.capitalize() if i == 0 else p for i, p in enumerate(str(ref["gtdb_taxon"]).split()))
+    return f"（GTDB分支 {taxon}）" if len(ref.get("gtdb_branches", [])) > 1 else f"（GTDB：{taxon}）"
 
 
 def _quantity(value):
@@ -230,7 +252,7 @@ def table_payload(document, subsection):
             values.append(bg["sentence"])
         values.extend([_detection(r), _quantity(r.get("value", r.get("abundance")))])
         if independent:
-            values.append(_quantity(ref["value"]) if ref else "未建立同物种对照")
+            values.append(_quantity(ref["value"]) + _gtdb_note(ref) if ref else "未建立同物种对照")
         values.append(f"P{ref['percentile']:.1f}" if ref else "未建立可比参考")
         if subsection == 2:
             values.append(bg["sentence"])
@@ -243,6 +265,8 @@ def table_payload(document, subsection):
     note = ""
     if independent:
         note = "主分析丰度与独立对照谱采用不同口径，分别列出；人群分位数仅对应对照谱丰度，按同流程参考人群计算，P50表示位于参考人群中间位置。"
+        if any(len((reference_for(document, r) or {}).get("gtdb_branches", [])) > 1 for r in records):
+            note += "对照谱按GTDB R232命名，部分物种被拆分为多个分支；标注“GTDB分支”的行只对应其中丰度最高的一支，不等同于主分析中的合并种。"
     elif any(reference_for(document, r) for r in records):
         note = "人群分位数按可比参考分布计算，P50表示位于参考人群中间位置；参考分布缺失时保留未建立。"
     return {"headers": headers, "rows": rows, "note": note, "detection_column_removed": removed_detection}

@@ -39,8 +39,17 @@ from .sections import (
 from .sections.context import Context
 from .sections.panel import watch_species
 
-BUILDER_VERSION = "consumer-web-builder-v7"
+BUILDER_VERSION = "consumer-web-builder-v10"
 SCHEMA_VERSION = "consumer-report/1"
+
+
+_REFERENCE_METHOD_CMD = (
+    "curatedMetagenomicData 健康标签成人粪便对照{n}；MetaPhlAn 3 / v30，目标谱 MetaPhlAn 3.0.14；"
+    "已分类物种内归一化；P5–P95 与 bootstrap 经验百分位不是疾病概率。")
+_REFERENCE_METHOD_MREPO = (
+    "MicrobiomeRepo 健康对照成人粪便宏基因组{n}；参考谱为 Sandpiper 2.0.1（SingleM / GTDB R232），"
+    "目标谱为固定版本 SingleM 与 GTDB R232 元包；分类到种的覆盖度内归一化；"
+    "P5–P95 与 bootstrap 经验百分位不是疾病概率。")
 
 
 def _sha256(path: Path) -> str:
@@ -115,6 +124,29 @@ def _cohort_bundle_hash() -> str:
             parts.append(hashlib.sha256((directory() / "manifest.json").read_bytes()).hexdigest())
         except OSError:
             parts.append(missing)
+    return "|".join(parts)
+
+
+def _reference_summary() -> str:
+    """Healthy-comparison provider and the reference / MR bundles it reads, for the cache key."""
+    from wgs_agent.reporting import diet_nutrition, disease_risk
+    from wgs_agent.reporting.reference import configured_provider, provider_module
+    provider = configured_provider()
+    parts = [provider]
+    directories = [("mrepo-disease-risk", disease_risk.mrepo_bundle_dir), ("mrepo-diet", diet_nutrition.mrepo_bundle_dir)]
+    try:
+        directories.insert(0, ("healthy", provider_module(provider).reference_dir))
+    except KeyError:
+        parts.append("unsupported-provider")
+    if provider == "microbiomerepo":
+        from wgs_agent.reporting import mrepo
+        directories.insert(1, ("healthy-pooled", mrepo.pooled_reference_dir))
+    for name, directory in directories:
+        try:
+            base = directory()
+            parts.append(name + ":" + (hashlib.sha256((base / "manifest.json").read_bytes()).hexdigest() if base else "unset"))
+        except OSError:
+            parts.append(name + ":missing")
     return "|".join(parts)
 
 
@@ -424,7 +456,7 @@ def build_report(
     cache_key = hashlib.sha256(
         "|".join([
             source_hash, BUILDER_VERSION, "1", glossary.version,
-            glossary.review_version(), str(glossary.allow_pending), _cohort_bundle_hash(),
+            glossary.review_version(), str(glossary.allow_pending), _cohort_bundle_hash(), _reference_summary(),
         ]).encode()
     ).hexdigest()
     output_path = results_dir / f"{sample_id}_consumer_report.json"
@@ -507,11 +539,13 @@ def build_report(
     # Methods are top-level, not a body block.
     report.methods = [
         MethodNote(section="参考人群", title="参考数据与对照", body=(
-            "curatedMetagenomicData 健康标签成人粪便对照"
-            + (f"，n={ctx.reference_n:,}" if ctx.reference_n else "")
-            + "；MetaPhlAn 3 / v30，目标谱 MetaPhlAn 3.0.14；已分类物种内归一化；P5–P95 与 bootstrap 经验百分位不是疾病概率。")),
+            (_REFERENCE_METHOD_MREPO if ctx.reference_provider == "microbiomerepo" else _REFERENCE_METHOD_CMD)
+            .format(n=f"，n={ctx.reference_n:,}" if ctx.reference_n else ""))),
         MethodNote(section="分档", title="分档规则", body="P5/P25/P75/P95 切分；置信区间跨越档位边界时降一档，不使用“明显”。"),
-        MethodNote(section="口径", title="两套口径", body="主分析物种谱与 cMD 独立对照谱分开使用，不能相加；组成比较使用对照谱重新归一化数值。"),
+        MethodNote(section="口径", title="两套口径", body=(
+            "主分析物种谱与 MicrobiomeRepo 独立对照谱（SingleM / GTDB 命名）分开使用，不能相加；组成比较使用对照谱重新归一化数值。"
+            if ctx.reference_provider == "microbiomerepo" else
+            "主分析物种谱与 cMD 独立对照谱分开使用，不能相加；组成比较使用对照谱重新归一化数值。")),
         MethodNote(section="典型度", title="组成典型度", body="样本与参考个体的 Bray-Curtis 距离，换算为留一法参考分布中的百分位。"),
         MethodNote(section="功能", title="功能潜力与聚合", body="按类别汇总所有已观测 HUMAnN 通路；EC 注释只补充贡献菌，不加入通路丰度或占比分母。"),
         MethodNote(section="毒力", title="毒力筛查", body="VFDB core 参考序列 reads 筛查；阈值和序列连接证据按模块输出记录；不等同于致病性判断。"),

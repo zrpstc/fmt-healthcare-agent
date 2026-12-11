@@ -1,4 +1,5 @@
-"""Refresh only cMD comparisons; historical population estimates are discarded."""
+"""Refresh the configured healthy-population comparison (cMD or MicrobiomeRepo); historical
+population estimates are discarded."""
 from __future__ import annotations
 import copy
 import logging
@@ -50,6 +51,25 @@ def _clear_historical(data):
     data.pop("cohort_insights", None)
 
 
+PROVIDERS = ("cmd", "microbiomerepo")
+
+
+def configured_provider() -> str:
+    """'' and 'cmd' select cMD; any other value must name a supported provider exactly."""
+    value = os.environ.get("WGS_HEALTHY_REFERENCE_PROVIDER", "").strip().lower()
+    return value or "cmd"
+
+
+def provider_module(name: str):
+    if name == "cmd":
+        from . import cmd
+        return cmd
+    if name == "microbiomerepo":
+        from . import mrepo
+        return mrepo
+    raise KeyError(name)
+
+
 def cohort_insights_for(sample_id: str, metadata: dict) -> dict:
     """Gut age, enterotype, health index and disease references; never raises."""
     from . import cohort_insights
@@ -62,21 +82,21 @@ def cohort_insights_for(sample_id: str, metadata: dict) -> dict:
 
 
 def refresh_reference_comparisons(data: dict, inputs: dict) -> dict:
-    """Read local cMD artifacts; never mutate input, execute profiling or fall back."""
+    """Read local provider artifacts; never mutate input, execute profiling or fall back."""
     from . import cmd
     result = copy.deepcopy(data)
     _clear_historical(result)
     metadata = result.setdefault("metadata", {})
     if not isinstance(metadata, dict):
         raise ValueError("分析元数据必须是JSON对象")
-    provider = os.environ.get("WGS_HEALTHY_REFERENCE_PROVIDER", "").strip().lower()
-    if provider not in {"", "cmd"}:
-        logger.warning("Unsupported healthy reference provider; only cmd is supported")
+    provider = configured_provider()
+    if provider not in PROVIDERS:
+        logger.warning("Unsupported healthy reference provider; only %s are supported", "/".join(PROVIDERS))
         comparison = {"audit": {"provider": "cmd", "status": "unavailable", "configured": True,
             "reason": "unsupported_provider", "reason_cn": cmd.REASONS["unsupported_provider"],
             "display_status": "未建立健康对照"}, "species": [], "diversity": []}
     else:
-        comparison = cmd.compare(str(result.get("sample_id", "")), metadata)
+        comparison = provider_module(provider).compare(str(result.get("sample_id", "")), metadata)
     result["healthy_comparison"] = comparison
     result["cohort_insights"] = cohort_insights_for(str(result.get("sample_id", "")), metadata)
     metadata["reference_comparison"] = {"version": VERSION, "healthy_population": comparison["audit"]}

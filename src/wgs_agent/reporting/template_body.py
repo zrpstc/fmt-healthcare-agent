@@ -324,7 +324,7 @@ class Body:
             if healthy.get("status") == "available":
                 self.out.append(
                     f"健康参考独立人数：{healthy['n_subjects']}；"
-                    f"匹配字段：{'、'.join(healthy.get('stratify_by', [])) or '总体（未匹配人口学）'}。"
+                    f"匹配字段：{reference_labels.matching_text(healthy)}。"
                 )
             elif healthy:
                 self.out.append("健康人群对照未建立：" + str(healthy.get("reason_cn", "参考数据不足")) + "。")

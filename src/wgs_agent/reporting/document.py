@@ -130,6 +130,18 @@ def _measurement_type(row: dict, parent: dict, fallback: str) -> str:
     return fallback
 
 
+def _zero_width_absent(row) -> bool:
+    """MicrobiomeRepo rows absent from the target whose reference P5 and P95 are both 0.
+
+    GTDB references carry thousands of rare species; such rows carry no information about the
+    sample and only inflate the report evidence.  They stay in ``healthy_comparison`` (and its
+    counts); cMD rows are never dropped.
+    """
+    if not isinstance(row, dict) or row.get("generated_by") != "mrepo-reference-v1":
+        return False
+    return all(finite(row.get(key)) == 0 for key in ("abundance", "p5", "p95"))
+
+
 def build_document(
     sample_id: str,
     species: dict,
@@ -227,14 +239,16 @@ def build_document(
                 reference += f"；参考样本 n={int(n_reference)}"
             percentile = finite(item.get("percentile"))
             if percentile is not None:
-                population = "cMD 健康对照" if item.get("generated_by") == "cmd-reference-v1" else str(item.get("reference_population") or "参考人群")
+                provider_label = reference_labels.short_for_version(item.get("generated_by"))
+                population = f"{provider_label} 健康对照" if provider_label else str(item.get("reference_population") or "参考人群")
                 reference += f"；{population}经验百分位 {number(percentile)}"
             item["reference_text"] = reference
         if group in {"healthy_species", "healthy_diversity"}:
             from .reference import STATUS_LABELS
             if item.get("status") == "not_detected" and not item.get("borderline") and p5 is not None and p5 > 0:
                 item["comparison"] = "below"
-            reference = (f"cMD P5–P95：{number(p5)}–{number(p95)}；"
+            provider_label = reference_labels.short_for_version(item.get("generated_by")) or "cMD"
+            reference = (f"{provider_label} P5–P95：{number(p5)}–{number(p95)}；"
                          + STATUS_LABELS.get(item.get("status"), "未建立健康对照"))
             for field, title in (("p5_ci95", "P5的95%CI"), ("p95_ci95", "P95的95%CI"),
                                  ("percentile_ci95", "目标百分位95%CI")):
@@ -244,7 +258,7 @@ def build_document(
             if item.get("borderline") and item.get("status") == "not_detected":
                 reference += "（边界不确定，不计为确认越界）"
             if item.get("percentile") is not None:
-                reference += f"；cMD经验百分位 {number(item['percentile'])}"
+                reference += f"；{provider_label}经验百分位 {number(item['percentile'])}"
             if item.get("n_reference") is not None:
                 reference += f"；参考独立人数 n={item['n_reference']}"
             item["reference_text"] = reference
@@ -265,6 +279,8 @@ def build_document(
 
     healthy_comparison = inputs.get("healthy_comparison") or {}
     for row in records(healthy_comparison, "species"):
+        if _zero_width_absent(row):
+            continue
         add("healthy_species", "HS", row, "taxonomic_estimate")
     for row in records(healthy_comparison, "diversity"):
         add("healthy_diversity", "HV", row, "calculated")
@@ -695,7 +711,7 @@ def render_markdown(document: dict) -> str:
     healthy = reference.get("healthy_population") or {}
     if healthy.get("status") == "available":
         output.append(
-            f"cMD健康人群对照：{text(healthy.get('cohort_id'))}，参考独立个体 n={healthy['n_subjects']}；"
+            f"{text(healthy.get('short_label') or 'cMD')}健康人群对照：{text(healthy.get('cohort_id'))}，参考独立个体 n={healthy['n_subjects']}；"
             f"队列版本：{text(healthy.get('cohort_version'))}。"
             + " ".join(healthy.get("limitations", []))
         )

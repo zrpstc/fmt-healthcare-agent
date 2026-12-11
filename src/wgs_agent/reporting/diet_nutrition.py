@@ -20,6 +20,11 @@ built).
 
 Training (``train``) runs on the cMD matrices when the bundle is prepared; the
 report only reads the stored bundle (``analyze``).  Plain JSON, no pickles.
+
+GTDB path: with ``WGS_MREPO_DIET_NUTRITION_DIR`` (built by
+``scripts/prepare_mrepo_diet_nutrition.py``) and a SingleM target, the same GTDB R232 features
+as ``disease_risk.gtdb_profile_features`` are used after the reference truncation floor;
+otherwise the cMD bundle and MetaPhlAn 3 target are used unchanged.
 """
 from __future__ import annotations
 
@@ -32,6 +37,8 @@ from threading import RLock
 import numpy as np
 
 from .disease_risk import (
+    CMD_TAXONOMY,
+    GTDB_TAXONOMY,
     MIN_PREVALENCE,
     MIN_TRAITS,
     PSEUDOCOUNT,
@@ -40,10 +47,14 @@ from .disease_risk import (
     _quantiles,
     _terms,
     absent_value,
+    feature_id,
+    gtdb_profile_features,
     profile_features,
+    weight_shares,
 )
 
 VERSION = "diet-nutrition-v1"
+GTDB_VERSION = "diet-nutrition-gtdb-v1"
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 WEIGHTS_PATH = PROJECT_ROOT / "knowledge_base" / "diet_mr" / "diet_mr_weights.json"
 GRID_POINTS = 80
@@ -78,11 +89,12 @@ def overall_value(percentiles: dict[str, float], directions: dict[str, str]) -> 
 
 
 # -------------------------------------------------------------- training
-def train(cohort, weights: dict) -> dict:
-    """Standardise MR features on cMD healthy adults and store score distributions.
+def train(cohort, weights: dict, *, feature_fn=feature_id, profiles=None) -> dict:
+    """Standardise MR features on healthy adults and store score distributions.
 
     ``cohort`` is a ``cohort_models.Cohort`` (subjects x MetaPhlAn species, percent);
-    only its healthy adults are used.
+    only its healthy adults are used.  The GTDB builder passes precomputed ``profiles``
+    (feature dicts aligned with ``cohort.labels``) and its ``feature_fn``.
     """
     healthy = np.array([row["group"] == "healthy" for row in cohort.labels])
     if healthy.sum() < 50:
@@ -91,9 +103,12 @@ def train(cohort, weights: dict) -> dict:
     for nutrient in nutrients:
         if nutrient.get("direction") not in DIRECTIONS:
             raise ValueError(f"nutrient {nutrient.get('id')} has no valid direction")
-    wanted = sorted({fid for n in nutrients for fid in _terms(n)})
-    rows = [row for row, keep in zip(cohort.values, healthy) if keep]
-    profiles = [profile_features(dict(zip(cohort.species, row))) for row in rows]
+    wanted = sorted({fid for n in nutrients for fid in _terms(n, feature_fn)})
+    if profiles is None:
+        rows = [row for row, keep in zip(cohort.values, healthy) if keep]
+        profiles = [profile_features(dict(zip(cohort.species, row))) for row in rows]
+    else:
+        profiles = [profile for profile, keep in zip(profiles, healthy) if keep]
     matrix = np.array([[p.get(f, absent_value(f)) for f in wanted] for p in profiles], dtype=float)
     detected = np.array([[f.startswith("alpha:") or f in p for f in wanted] for p in profiles], dtype=bool)
     prevalence = detected.mean(axis=0)
@@ -109,7 +124,7 @@ def train(cohort, weights: dict) -> dict:
     models, skipped = [], []
     subject_pct: dict[str, np.ndarray] = {}
     for nutrient in nutrients:
-        terms = _terms(nutrient)
+        terms = _terms(nutrient, feature_fn)
         used = [t for f, t in terms.items() if f in features]
         total_weight = sum(abs(t["weight"]) for t in terms.values())
         used_weight = sum(abs(t["weight"]) for t in used)
@@ -195,9 +210,12 @@ def score_nutrient(model: dict, spec: dict, values: dict[str, float]) -> dict:
 
 
 def score_profile(model: dict, profile: dict[str, float]) -> dict:
+    return score_features(model, profile_features(profile))
+
+
+def score_features(model: dict, values: dict[str, float]) -> dict:
     from .cohort_insights import quantile_percentile
 
-    values = profile_features(profile)
     nutrients = [score_nutrient(model, spec, values) for spec in model.get("nutrients", [])]
     result: dict = {"nutrients": nutrients, "overall": None}
     spec = model.get("overall")
@@ -240,27 +258,98 @@ def bundle_dir() -> Path:
     return prepared_dir("diet_nutrition") or runtime_path("WGS_CMD_DIET_NUTRITION_DIR", "reference", "cmd", VERSION)
 
 
-def load_bundle(base: Path) -> tuple[dict, dict, dict]:
+def mrepo_bundle_dir() -> Path | None:
+    """WGS_MREPO_DIET_NUTRITION_DIR (GTDB R232 bundle), or None when not configured."""
+    import os
+    from wgs_fmt_platform.paths import runtime_path
+    if not os.environ.get("WGS_MREPO_DIET_NUTRITION_DIR", "").strip():
+        return None
+    return runtime_path("WGS_MREPO_DIET_NUTRITION_DIR", "reference", "microbiomerepo", GTDB_VERSION)
+
+
+def load_bundle(base: Path, version: str = VERSION) -> tuple[dict, dict, dict]:
     from .population_reference import digest
     raw = {name: (base / name).read_bytes() for name in ("manifest.json", "models.json")}
     hashes = {name: digest(value) for name, value in raw.items()}
-    key = tuple(sorted(hashes.items()))
+    key = (version, *sorted(hashes.items()))
     with _LOCK:
         if key not in _CACHE:
             manifest = json.loads(raw["manifest.json"])
             model = json.loads(raw["models.json"])
-            if (not isinstance(manifest, dict) or manifest.get("schema_version") != VERSION
+            if (not isinstance(manifest, dict) or manifest.get("schema_version") != version
                     or manifest.get("files", {}).get("models.json") != hashes["models.json"]
-                    or not isinstance(model, dict) or model.get("version") != VERSION):
+                    or not isinstance(model, dict) or model.get("version") != version):
                 raise ValueError("invalid_bundle")
-            _CACHE.clear()
+            if len(_CACHE) >= 2:
+                _CACHE.clear()
             _CACHE[key] = (manifest, model)
         manifest, model = _CACHE[key]
     return copy.deepcopy(manifest), model, hashes
 
 
+def _analyze_gtdb(sample_id: str, metadata: dict):
+    """(result, None) from the GTDB bundle and SingleM target, or (None, reason) to fall back to cMD."""
+    from . import mrepo
+    from .population_reference import token, valid_sample_id
+    base = mrepo_bundle_dir()
+    if base is None:
+        return None, "not_configured"
+    if not valid_sample_id(sample_id):
+        return None, "invalid_target"
+    try:
+        manifest, model, hashes = load_bundle(base, GTDB_VERSION)
+    except OSError:
+        return None, "bundle_missing"
+    except (ValueError, TypeError, KeyError, UnicodeError):
+        return None, "invalid_bundle"
+    try:
+        species, genus, merged, profile_sha = mrepo.load_target(sample_id, metadata, model.get("truncation") or {})
+    except FileNotFoundError:
+        return None, "target_missing"
+    except PermissionError:
+        return None, "target_unreadable"
+    except mrepo.IncompatibleTarget:
+        return None, "incompatible_pipeline"
+    except (OSError, ValueError, TypeError, KeyError, UnicodeError):
+        return None, "invalid_target"
+    if token(merged.get("qc_status")) in {"failed", "fail", "不通过", "未通过"}:
+        return None, "target_qc_failed"
+    try:
+        scored = score_features(model, gtdb_profile_features(species, genus))
+    except (KeyError, TypeError, ValueError, IndexError, ZeroDivisionError):
+        return None, "invalid_bundle"
+    if not math.isfinite(sum(n["score"] for n in scored["nutrients"])):
+        return None, "invalid_bundle"
+    audit = {"status": "available", "generated_by": GTDB_VERSION, "provider": "microbiomerepo",
+             "taxonomy": GTDB_TAXONOMY, "file_sha256": hashes, "target_profile_sha256": profile_sha,
+             "n_healthy": manifest.get("n_healthy"), "cohort_version": manifest.get("cohort_version"),
+             "country": manifest.get("country"), "weights_sha256": manifest.get("weights_sha256"),
+             "z_clip": model.get("z_clip"), "truncation": model.get("truncation"),
+             "coverage_weight_share": weight_shares(scored["nutrients"]), "formula": "score = Σ β × (−lgP) × z"}
+    return {"audit": audit, **scored}, None
+
+
 def analyze(sample_id: str, metadata: dict | None = None) -> dict:
-    """Score every nutrient for one sample; ``audit.status`` says whether it worked."""
+    """Score every nutrient for one sample; ``audit.status`` says whether it worked.
+
+    GTDB R232 (MicrobiomeRepo + SingleM) when configured and ready, else the cMD bundle.
+    """
+    metadata = dict(metadata or {})
+    result, reason = _analyze_gtdb(sample_id, metadata)
+    if result is not None:
+        return result
+    result = _analyze_cmd(sample_id, metadata)
+    audit = result["audit"]
+    audit.update(provider="cmd", taxonomy=CMD_TAXONOMY)
+    if reason != "not_configured":
+        audit["mrepo_fallback_reason"] = reason
+    if result.get("nutrients"):
+        audit["coverage_weight_share"] = weight_shares(result["nutrients"])
+    return result
+
+
+def _analyze_cmd(sample_id: str, metadata: dict | None = None) -> dict:
+    """The cMD bundle on the MetaPhlAn 3 target (unchanged contract)."""
     from . import cohort_insights
     from .population_reference import token, valid_sample_id
 

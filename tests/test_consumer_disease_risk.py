@@ -76,3 +76,21 @@ def test_disease_risk_hidden_without_bundle(monkeypatch):
     assert not any(s["id"] == "disease-risk" for s in report["sections"])
     assert any(o["section"] == "disease-risk" for o in report["omissions"])
     assert "disease_risk" not in {a["id"] for a in report["summary"]["assessments"]}
+
+
+def test_gtdb_style_distributions_survive_the_consumer_checks(monkeypatch):
+    """GTDB R232 drivers (placeholder genera with accession digits) must not hide the chart."""
+    risk = synthetic_risk()
+    row = next(r for r in risk["diseases"] if r.get("patients"))
+    row["risk_drivers"] = [
+        {"feature": "species:uba11524 sp000437595", "weight": 0.8, "z": -1.5, "contribution": 1.2, "detected": False},
+        {"feature": "genus:umgs1766", "weight": 0.5, "z": -1.0, "contribution": 0.5, "detected": False},
+    ]
+    report = _build(monkeypatch, risk)
+    section = next(s for s in report["sections"] if s["id"] == "disease-risk")
+    blocks = {b["title"]: b for sub in section["subsections"] for b in sub["blocks"] if b["type"] == "risk_distribution"}
+    assert row["name_cn"] in blocks, "the featured chart with GTDB drivers is kept"
+    drivers = "、".join(blocks[row["name_cn"]]["drivers"])
+    assert "UBA11524 sp000437595" in drivers and "UMGS1766" in drivers
+    hidden = [o for o in report["omissions"] if o["section"] == "disease-risk" and "内容块" in o["item"]]
+    assert hidden == []
